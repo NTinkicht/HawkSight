@@ -37,7 +37,7 @@ stand-in for cylinders. It is also the fallback when `hawksight_custom.pt` is mi
 `yolov8n.pt` is not stored in the repo. The first time you start with YOLOv8n,
 HawkSight downloads it (about 6 MB) from the official Ultralytics GitHub release
 and shows "Downloading yolov8n.pt…". This needs an internet connection once; if the
-download fails, the log says so and START works again.
+download fails, the log says so and Start works again.
 
 ## Setup (once)
 
@@ -92,9 +92,10 @@ the desktop app with the `.venv` Python.
    **HawkSight (best for cylinders)** (`hawksight_custom.pt`, only listed when
    the file exists) or **Basic YOLOv8n (spots bottles)**, which uses the stock
    COCO "bottle" class as a stand-in for cylinders. This choice is locked while
-   the camera is on; press STOP to change it.
+   the camera is on; press Stop to change it.
 3. **How sure before it alerts** sets the confidence threshold (default 65 %).
-4. Press the green **START** button (or `S`). The camera takes a few seconds to open.
+4. Press the green **▶ Start** button in the top bar (or `S`). The camera takes
+   a few seconds to open; then the button turns into a red **■ Stop** (or `X`).
 
 | Key | Action |
 |-----|--------|
@@ -116,7 +117,7 @@ Two buttons at the top of the window:
   press the big green **▶ CONTINUE LIVE** button that appears in the sidebar
   under "Show log" (or `C`).
   Detection keeps running in the background during a replay. Replay still works
-  after STOP and starts fresh on the next START. It keeps only the frames the
+  after Stop and starts fresh on the next Start. It keeps only the frames the
   detector processed, so on a slow PC (low FPS) it will look choppy.
 
 The settings sit in a row in the top bar, under the logo: **What to look for**,
@@ -126,9 +127,6 @@ The sidebar has these parts, from the top:
 - **Light + How sure:** a small light that blinks red while a gas cylinder is
   spotted, next to how sure the detector is (for example 87 %). Grey means
   nothing is spotted or the camera is off.
-- **Camera on / off:** START and STOP. The button you can press next is lit
-  and the other is dark: while the camera is on, STOP is neon red; while it is
-  off, START is neon green.
 - **Show log:** hidden until clicked. Lists sightings, photos, detector and
   camera changes, and problems.
 
@@ -147,7 +145,7 @@ the video area says what happened and what to do next in plain words.
 - Confirmed cylinders get a green box and confidence label, and the alert
   light and the video border blink.
 - If the model fails to load or the camera can't open, the video area explains
-  the problem, the log has the details, and START works again.
+  the problem, the log has the details, and Start works again.
 
 ## Tests
 

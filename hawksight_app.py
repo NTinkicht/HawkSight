@@ -135,7 +135,7 @@ class DisplayManager:
         )
         self._canvas.create_text(
             cx, cy + bh // 2 + 52,
-            text="Press the green  START  button to begin",
+            text="Press  ▶ Start  at the top to begin",
             fill="#8a8a8c", font=(FONT, 9),
         )
 
@@ -159,15 +159,16 @@ class DisplayManager:
 class PillButton(tk.Canvas):
     """A small rounded button (Tk buttons can't have round corners), with a
     hover glow and a dimmed disabled look. invoke() does nothing while it is
-    disabled, like tk.Button, so keyboard shortcuts can call it safely."""
+    disabled, like tk.Button, so keyboard shortcuts can call it safely.
+    `fit` lists other labels set_look() may show, so the width never jumps."""
 
     def __init__(self, parent, text: str, command, *, parent_bg: str,
                  bg: str, fg: str, hover_bg: str, hover_fg: str,
                  off_bg: str, off_fg: str, font=None, padx: int = 14,
-                 pady: int = 6):
+                 pady: int = 6, fit: tuple = ()):
         font = font or (FONT, 9, "bold")
         f = tkfont.Font(font=font)
-        w = f.measure(text) + 2 * padx
+        w = max(f.measure(t) for t in (text, *fit)) + 2 * padx
         h = f.metrics("linespace") + 2 * pady
         super().__init__(parent, width=w, height=h, bg=parent_bg,
                          highlightthickness=0, bd=0)
@@ -194,6 +195,16 @@ class PillButton(tk.Canvas):
 
     def set_enabled(self, enabled: bool):
         self._enabled = enabled
+        self._paint()
+
+    @property
+    def text(self) -> str:
+        return self.itemcget(self._text, "text")
+
+    def set_look(self, text: str, **colors):
+        """Change the label and any of the colours given to __init__."""
+        self.itemconfig(self._text, text=text)
+        self._colors.update(colors)
         self._paint()
 
     def invoke(self):
@@ -236,13 +247,6 @@ class HawkSightApp(tk.Tk):
     FG        = "#d8d8d8"
     FG_MID    = "#b4b4b4"   # secondary text, ~7:1 on PANEL
     FG_DIM    = "#9a9a9a"   # labels and hints, >= 4.5:1 on PANEL and CARD_BG
-
-    # START / STOP: the button you can press next is lit; the other is dark.
-    # Neon: dark text, since white is unreadable on neon green.
-    LIT  = {"start": "#39ff14", "stop": "#ff1744"}
-    LIT_FG = "#0a0a0a"
-    GLOW_RING = {"start": "#1e8f0a", "stop": "#99112b"}   # soft neon halo
-    DARK = {"start": ("#0e2016", "#4d7d62"), "stop": ("#241010", "#85514c")}
 
     # Spacing scale (px): every gap in the layout is one of these.
     S1, S2, S3, S4 = 4, 8, 12, 16
@@ -347,9 +351,12 @@ class HawkSightApp(tk.Tk):
     def _bind_keys(self):
         # Each shortcut presses its button; invoke() does nothing while the
         # button is disabled. Bind both cases so Caps Lock doesn't matter.
-        for key, button in (("s", self._btn_start), ("x", self._btn_stop)):
+        # S only starts and X only stops, both through the Start/Stop button.
+        for key, running in (("s", False), ("x", True)):
             for k in (key, key.upper()):
-                self.bind(f"<{k}>", lambda _, b=button: b.invoke())
+                self.bind(f"<{k}>", lambda _, r=running:
+                          self._controller.is_running == r
+                          and self._btn_power.invoke())
         for key, button in (("p", self._btn_shot), ("r", self._btn_replay),
                             ("c", self._btn_continue)):
             for k in (key, key.upper()):
@@ -424,13 +431,19 @@ class HawkSightApp(tk.Tk):
         right = tk.Frame(inner, bg=self.HEADER)
         right.pack(side=tk.RIGHT)
 
-        # Middle: Screenshot and Replay, centred in the space that is left.
+        # Middle: Start/Stop, Screenshot and Replay, centred in the space
+        # that is left.
         tools = tk.Frame(inner, bg=self.HEADER)
         tools.pack(side=tk.LEFT, expand=True)
         pill = dict(parent_bg=self.HEADER, bg=self.CARD_BG, fg=self.FG,
                     hover_bg=self.ORANGE, hover_fg="white",
                     off_bg=self.PANEL, off_fg="#77777a",
                     font=(FONT, 10, "bold"), padx=18, pady=8)
+        self._btn_power = PillButton(
+            tools, self.POWER_START, self._on_power,
+            fit=(self.POWER_STOP, self.POWER_LOADING), **pill)
+        self._btn_power.pack(side=tk.LEFT, padx=(0, S3))
+        self._set_power_look(running=False)
         self._btn_shot = PillButton(tools, "◉  Screenshot",
                                     self._on_snapshot, **pill)
         self._btn_shot.pack(side=tk.LEFT, padx=(0, S3))
@@ -512,7 +525,8 @@ class HawkSightApp(tk.Tk):
         self._canvas.bind("<Configure>", self._on_canvas_resize)
 
     # ── Sidebar ───────────────────────────────────────────────────────────────
-    # Four titled sections. The log is last and takes whatever height is left.
+    # Screenshot preview, detection light, then the log, which takes whatever
+    # height is left.
 
     def _build_sidebar(self, parent):
         sb = tk.Frame(parent, bg=self.PANEL, width=self.SIDEBAR_W)
@@ -521,16 +535,7 @@ class HawkSightApp(tk.Tk):
 
         self._build_shot_preview(sb)
         self._build_indicator(sb)
-        self._build_controls(self._section(sb, "Camera on / off"))
         self._build_log(sb)
-
-    def _section(self, parent, title: str) -> tk.Frame:
-        frame = tk.Frame(parent, bg=self.PANEL)
-        frame.pack(fill=tk.X, padx=self.S3, pady=(self.S3, 0))
-        tk.Label(frame, text=title.upper(), font=(FONT, 8, "bold"),
-                 bg=self.PANEL, fg=self.FG_DIM).pack(anchor=tk.W,
-                                                     pady=(0, self.S2))
-        return frame
 
     # ── Detection light ───────────────────────────────────────────────────────
     # One small row: a light that blinks red while a cylinder is spotted,
@@ -564,46 +569,26 @@ class HawkSightApp(tk.Tk):
     def light_color(self) -> str:
         return self._light.itemcget(self._light_dot, "fill")
 
-    # ── Controls ──────────────────────────────────────────────────────────────
+    # ── Start / Stop ──────────────────────────────────────────────────────────
+    # One toggle in the top bar: green Start while the camera is off, red Stop
+    # while it is on, greyed-out "Loading…" while the detector gets ready.
 
-    def _build_controls(self, parent):
-        cfg = dict(relief=tk.FLAT, cursor="hand2", bd=0)
-
-        self._ring_start = tk.Frame(parent, bg=self.PANEL)
-        self._ring_start.pack(fill=tk.X)
-        self._btn_start = tk.Button(
-            self._ring_start, text="▶   START", font=(FONT, 12, "bold"),
-            activebackground=self.GREEN_DK, activeforeground="white",
-            command=self._on_start, **cfg,
-        )
-        self._btn_start.pack(fill=tk.X, padx=3, pady=3, ipady=self.S2)
-
-        self._ring_stop = tk.Frame(parent, bg=self.PANEL)
-        self._ring_stop.pack(fill=tk.X, pady=(self.S1, 0))
-        self._btn_stop = tk.Button(
-            self._ring_stop, text="■   STOP", font=(FONT, 12, "bold"),
-            activebackground=self.RED_DK, activeforeground="white",
-            command=self._on_stop, state=tk.DISABLED, **cfg,
-        )
-        self._btn_stop.pack(fill=tk.X, padx=3, pady=3, ipady=self.S2)
-        self._set_power_look(running=False)
-
-        # Loading indicator: only takes up space while a model is loading.
-        self._lbl_loading = tk.Label(parent, text="", wraplength=240,
-                                     justify=tk.LEFT,
-                                     font=(FONT, 9, "italic"),
-                                     bg=self.PANEL, fg=self.ORANGE_LT)
+    POWER_START, POWER_STOP, POWER_LOADING = "▶  Start", "■  Stop", "Loading…"
 
     def _set_power_look(self, running: bool):
-        """Camera on: STOP neon red, START dark. Camera off: START neon
-        green, STOP dark. Steady colours, no animation."""
-        for name, btn, ring in (("start", self._btn_start, self._ring_start),
-                                ("stop", self._btn_stop, self._ring_stop)):
-            lit = (name == "stop") == running
-            bg, fg = (self.LIT[name], self.LIT_FG) if lit else self.DARK[name]
-            # Disabled buttons keep these colours instead of greying out.
-            btn.config(bg=bg, fg=fg, disabledforeground=fg)
-            ring.config(bg=self.GLOW_RING[name] if lit else self.PANEL)
+        if running:
+            look = (self.POWER_STOP, self.RED, self.RED_DK)
+        else:
+            look = (self.POWER_START, self.GREEN, self.GREEN_DK)
+        text, bg, hover_bg = look
+        self._btn_power.set_look(text, bg=bg, fg="white", hover_bg=hover_bg)
+        self._btn_power.set_enabled(True)
+
+    def _on_power(self):
+        if self._controller.is_running:
+            self._on_stop()
+        else:
+            self._on_start()
 
     # ── Settings ──────────────────────────────────────────────────────────────
 
@@ -657,13 +642,6 @@ class HawkSightApp(tk.Tk):
                                   font=(FONT, 9, "bold"),
                                   bg=bg, fg=self.ORANGE)
         self._lbl_conf.pack(side=tk.LEFT, padx=(S2, 0))
-
-    def _set_loading(self, text: str):
-        self._lbl_loading.config(text=text)
-        if text:
-            self._lbl_loading.pack(anchor=tk.W, pady=(self.S1, 0))
-        else:
-            self._lbl_loading.pack_forget()
 
     # ── Last screenshot preview ───────────────────────────────────────────────
 
@@ -806,18 +784,16 @@ class HawkSightApp(tk.Tk):
             return
         self._starting = True
         self._set_camera_controls()
-        self._btn_start.config(state=tk.DISABLED)
+        self._btn_power.set_look(self.POWER_LOADING)
+        self._btn_power.set_enabled(False)
         self._cmb_model.config(state=tk.DISABLED)
         if self._model.is_loaded or MODEL_PATHS[self._model_key].exists():
             self._sv_status.set("Getting ready…")
-            self._set_loading("Getting ready, this takes a few seconds…")
         else:
             name = MODEL_PATHS[self._model_key].name
             self._sv_status.set("Downloading the detector (first time only)…")
-            self._set_loading(
-                f"Downloading {name} (first time only, about 6 MB)…"
-            )
-            self._log_write(f"◆ {name} not found, downloading it once…", "div")
+            self._log_write(f"◆ {name} not found, downloading it once "
+                            "(about 6 MB)…", "div")
 
         self._model.conf = self._sv_conf.get()
         self._video      = VideoSource(self._camera)
@@ -839,7 +815,7 @@ class HawkSightApp(tk.Tk):
         except Exception as exc:
             if downloading:
                 message = (f"⚠  Could not download {path.name}. Check the "
-                           f"internet connection and press START again. ({exc})")
+                           f"internet connection and press Start again. ({exc})")
             else:
                 message = f"⚠  Could not load model: {exc}"
             self._start_result = (False, "Detector problem", message)
@@ -851,7 +827,7 @@ class HawkSightApp(tk.Tk):
                 False, "Camera problem",
                 f"⚠  Could not open {camera_label(self._camera)}. Close other "
                 "apps using it (Teams, Zoom, Camera), check Windows Settings › "
-                "Privacy & security › Camera, then press START again.")
+                "Privacy & security › Camera, then press Start again.")
 
     def _wait_for_start(self):
         if self._start_result is None:
@@ -862,9 +838,7 @@ class HawkSightApp(tk.Tk):
     def _post_start(self, ok: bool, status: str, message: str):
         self._starting = False
         self._set_camera_controls()
-        self._set_loading("")
         if ok:
-            self._btn_stop.config(state=tk.NORMAL)
             self._set_power_look(running=True)
             self._sv_status.set("Watching")
             self._badge.config(text="● ON", fg=self.GREEN)
@@ -879,7 +853,6 @@ class HawkSightApp(tk.Tk):
             self._poll_id  = self.after(30,   self._poll_frames)
             self._badge_id = self.after(900,  self._pulse_live_badge)
         else:
-            self._btn_start.config(state=tk.NORMAL)
             self._set_power_look(running=False)
             self._cmb_model.config(state="readonly")
             self._sv_status.set(status)
@@ -895,9 +868,9 @@ class HawkSightApp(tk.Tk):
                         "⟳ Find cameras.")
             elif status == "Camera problem":
                 hint = ("Close other apps that use the camera (Teams, Zoom), "
-                        "then press START again.")
+                        "then press Start again.")
             elif "download" in message:
-                hint = "Check the internet connection, then press START again."
+                hint = "Check the internet connection, then press Start again."
             else:
                 hint = "Try the other choice under “What to look for”."
             self._show_idle(f"⚠  {status}", hint, "#e8705f")
@@ -910,11 +883,9 @@ class HawkSightApp(tk.Tk):
                 setattr(self, attr, None)
 
         self._controller.stop()
-        self._show_idle("Stopped", "Press START to watch again.")
-        self._btn_stop.config(state=tk.DISABLED)
+        self._show_idle("Stopped", "Press Start to watch again.")
         self._set_power_look(running=False)
         self._btn_shot.set_enabled(False)
-        self._btn_start.config(state=tk.NORMAL)
         self._cmb_model.config(state="readonly")
         self._sv_status.set("Stopped")
         self._sv_fps.set("—")

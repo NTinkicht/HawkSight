@@ -69,7 +69,17 @@ class AppTestCase(unittest.TestCase):
 class StartupTest(AppTestCase):
     def test_window_starts_idle(self):
         self.assertEqual(self.app._sv_status.get(), "Ready")
-        self.assertEqual(str(self.app._btn_start["state"]), tk.NORMAL)
+        self.assertTrue(self.app._btn_power.enabled)
+        self.assertEqual(self.app._btn_power.text, "▶  Start")
+
+    def test_power_button_sits_just_left_of_screenshot(self):
+        tools = self.app._btn_shot.master
+        self.assertIs(self.app._btn_power.master, tools)
+        order = tools.pack_slaves()
+        self.assertEqual(order.index(self.app._btn_power) + 1,
+                         order.index(self.app._btn_shot))
+        self.assertEqual(self.app._btn_power["height"],
+                         self.app._btn_shot["height"])
 
 
 class ModelLoadFailureTest(AppTestCase):
@@ -80,9 +90,9 @@ class ModelLoadFailureTest(AppTestCase):
 
         self.app._on_start()
         recovered = _pump_until(
-            self.app, lambda: str(self.app._btn_start["state"]) == tk.NORMAL)
+            self.app, lambda: self.app._btn_power.enabled)
 
-        self.assertTrue(recovered, "START button stayed disabled")
+        self.assertTrue(recovered, "Start button stayed disabled")
         self.assertEqual(str(self.app._cmb_model["state"]), "readonly")
         self.assertEqual(self.app._sv_status.get(), "Detector problem")
         self.assertIn("weights file is corrupt", self.log_text())
@@ -118,9 +128,9 @@ class StockModelTest(AppTestCase):
         self.app._on_start()
         self.assertIn("downloading", self.app._sv_status.get().lower())
         recovered = _pump_until(
-            self.app, lambda: str(self.app._btn_start["state"]) == tk.NORMAL)
+            self.app, lambda: self.app._btn_power.enabled)
 
-        self.assertTrue(recovered, "START button stayed disabled")
+        self.assertTrue(recovered, "Start button stayed disabled")
         self.assertIn("Could not download yolov8n.pt", self.log_text())
         self.assertIn("internet connection", self.log_text())
 
@@ -160,7 +170,7 @@ class ModelDropdownTest(AppTestCase):
         self.app._on_start()
         self.assertEqual(str(self.app._cmb_model["state"]), tk.DISABLED)
         _pump_until(self.app,
-                    lambda: str(self.app._btn_start["state"]) == tk.NORMAL)
+                    lambda: self.app._btn_power.enabled)
         self.assertEqual(str(self.app._cmb_model["state"]), "readonly")
 
 
@@ -191,26 +201,27 @@ class CameraDropdownTest(AppTestCase):
         self.assertEqual(self.app._sv_camera.get(), "Camera 0 (laptop)")
         self.assertEqual(str(self.app._cmb_camera["state"]), "readonly")
 
-    def test_the_button_to_press_next_is_lit_and_steady(self):
+    def test_power_button_toggles_between_start_and_stop(self):
         app = self.app
-        lit_start, lit_stop = app.LIT["start"], app.LIT["stop"]
-        dark_start, dark_stop = app.DARK["start"][0], app.DARK["stop"][0]
+        btn = app._btn_power
 
-        def colours_over(seconds):
-            seen = set()
-            _pump_until(app, lambda: seen.add((app._btn_start["bg"],
-                                               app._btn_stop["bg"])) and False,
-                        timeout=seconds)
-            return seen
+        def fill():
+            return btn.itemcget(btn._shape, "fill")
 
-        # Camera off (just opened): START lit, STOP dark, no animation.
-        self.assertEqual(colours_over(1.0), {(lit_start, dark_stop)})
+        self.assertEqual((btn.text, fill()), ("▶  Start", app.GREEN))
 
-        self.start_and_wait()
-        self.assertEqual(colours_over(1.0), {(dark_start, lit_stop)})
+        btn.invoke()
+        self.assertEqual(btn.text, "Loading…")
+        self.assertFalse(btn.enabled)
+        self.assertTrue(_pump_until(
+            app, lambda: app._sv_status.get() == "Watching"))
+        self.assertEqual((btn.text, fill()), ("■  Stop", app.RED))
+        self.assertTrue(btn.enabled)
 
-        app._on_stop()
-        self.assertEqual(colours_over(1.0), {(lit_start, dark_stop)})
+        btn.invoke()
+        self.assertFalse(app._controller.is_running)
+        self.assertEqual(app._sv_status.get(), "Stopped")
+        self.assertEqual((btn.text, fill()), ("▶  Start", app.GREEN))
 
     def test_start_uses_the_chosen_camera(self):
         self.choose("Camera 2")
@@ -277,7 +288,7 @@ class CameraDropdownTest(AppTestCase):
                         lambda: self.app._sv_status.get() == "Camera problem")
         self.assertIn("Could not open Camera 0 (laptop)", self.log_text())
         self.assertIn("Privacy", self.log_text())
-        self.assertEqual(str(self.app._btn_start["state"]), tk.NORMAL)
+        self.assertTrue(self.app._btn_power.enabled)
 
 
 class EasyUiTest(AppTestCase):
@@ -326,7 +337,7 @@ class EasyUiTest(AppTestCase):
             for i in self.app._canvas.find_all()
             if self.app._canvas.type(i) == "text")
         self.assertIn("Camera problem", canvas_text)
-        self.assertIn("press START again", canvas_text)
+        self.assertIn("press Start again", canvas_text)
 
 
 class PhotoKeyTest(AppTestCase):
@@ -503,6 +514,18 @@ class KeyboardShortcutTest(AppTestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
         log.assert_not_called()
 
+    def test_start_key_does_not_stop_and_stop_key_stops(self):
+        with mock.patch.object(hawksight_app, "VideoSource", FakeVideo):
+            self.app._model.load = lambda: None
+            self.press("s")
+            self.assertTrue(_pump_until(
+                self.app, lambda: self.app._sv_status.get() == "Watching"))
+            self.press("s")
+            self.assertTrue(self.app._controller.is_running)
+            self.press("x")
+            self.assertFalse(self.app._controller.is_running)
+            self.assertEqual(self.app._btn_power.text, "▶  Start")
+
     def test_start_key_works_with_caps_lock(self):
         def broken_load():
             raise RuntimeError("no model in tests")
@@ -510,7 +533,7 @@ class KeyboardShortcutTest(AppTestCase):
         self.press("S")
         self.assertNotEqual(self.app._sv_status.get(), "Ready")
         _pump_until(self.app,
-                    lambda: str(self.app._btn_start["state"]) == tk.NORMAL)
+                    lambda: self.app._btn_power.enabled)
 
 
 if __name__ == "__main__":

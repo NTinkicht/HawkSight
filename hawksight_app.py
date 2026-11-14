@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -36,9 +37,75 @@ MODEL_LABELS = {"custom": "HawkSight (best for cylinders)",
                 "yolo":   "Basic YOLOv8n (spots bottles)"}
 DEFAULT_MODEL_KEY = "custom" if DEFAULT_MODEL == CUSTOM_PT else "yolo"
 SNAP_DIR = _ROOT / "snapshots"
-REPLAY_SECONDS = 15
+REPLAY_SECONDS = 15                      # default "Replay time"
+REPLAY_MIN, REPLAY_MAX, REPLAY_STEP = 5, 60, 5
+# Choices remembered between runs (git-ignored).
+SETTINGS_FILE = _ROOT / "settings.json"
 # On a laptop, camera 0 is the built-in one. Used when the scan finds nothing.
 LAPTOP_CAMERA = 0
+
+
+def load_settings() -> dict:
+    """Saved choices, or {} when the file is missing or unreadable."""
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(settings: dict):
+    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+
+def clean_replay_seconds(value) -> int:
+    """Round to the nearest step and keep within 5–60 s; junk gives 15."""
+    try:
+        v = round(float(value) / REPLAY_STEP) * REPLAY_STEP
+    except (TypeError, ValueError, OverflowError):
+        return REPLAY_SECONDS
+    return min(max(v, REPLAY_MIN), REPLAY_MAX)
+
+
+# Keyboard shortcuts that can be changed in Settings › Controls:
+# (action, name shown, default key). Keys are Tk keysyms; letters are kept
+# lowercase and work with Caps Lock too. Esc is fixed: it exits full screen
+# and cancels a key change.
+SHORTCUTS = (("start",      "Start",         "s"),
+             ("stop",       "Stop",          "x"),
+             ("shot",       "Screenshot",    "p"),
+             ("replay",     "Replay",        "r"),
+             ("continue",   "Continue live", "c"),
+             ("fullscreen", "Full screen",   "F9"))
+DEFAULT_KEYS = {action: key for action, _, key in SHORTCUTS}
+SHORTCUT_NAMES = {action: name for action, name, _ in SHORTCUTS}
+# Pressing one of these while choosing a key is ignored (keeps waiting).
+IGNORED_KEYS = {"Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L",
+                "Alt_R", "Caps_Lock", "Num_Lock", "Scroll_Lock", "Win_L",
+                "Win_R", "Super_L", "Super_R", "Meta_L", "Meta_R", "App", "??"}
+
+
+def norm_key(keysym: str) -> str:
+    return keysym.lower() if len(keysym) == 1 else keysym
+
+
+def key_name(key: str) -> str:
+    """How a key is shown: "P", "F9", "Space", "Esc"."""
+    if key == "Escape":
+        return "Esc"
+    return key.upper() if len(key) == 1 else key[:1].upper() + key[1:]
+
+
+def clean_keys(saved) -> dict:
+    """Saved keys over the defaults; anything odd or doubled gives the defaults."""
+    keys = dict(DEFAULT_KEYS)
+    if not isinstance(saved, dict):
+        return keys
+    for action, key in saved.items():
+        if (action in keys and isinstance(key, str) and key
+                and key != "Escape" and key not in IGNORED_KEYS):
+            keys[action] = norm_key(key)
+    return keys if len(set(keys.values())) == len(keys) else dict(DEFAULT_KEYS)
 
 
 def camera_label(index: int) -> str:
@@ -279,7 +346,13 @@ class HawkSightApp(tk.Tk):
         self._is_fullscreen = False
         self._idle_msg: Optional[tuple] = None   # None = "Ready!" placeholder
         self._status_id: Optional[str] = None    # pending status-bar restore
-        self._replay = ReplayBuffer(seconds=REPLAY_SECONDS)
+        self._prefs = load_settings()
+        self._replay_seconds = clean_replay_seconds(
+            self._prefs.get("replay_seconds", REPLAY_SECONDS))
+        self._replay = ReplayBuffer(seconds=self._replay_seconds)
+        self._keys = clean_keys(self._prefs.get("keys"))
+        self._bound_keys: list[str] = []          # sequences bound on the window
+        self._capturing: Optional[str] = None     # action waiting for a new key
         # Replay plays in the main video area until "Continue live".
         self._replay_frames: Optional[list] = None
         self._replay_i  = 0
@@ -332,6 +405,21 @@ class HawkSightApp(tk.Tk):
         style.configure("TScale", background=self.ORANGE,
                         troughcolor=self.CARD_BG, bordercolor=self.SEP,
                         lightcolor=self.ORANGE, darkcolor=self.ORANGE_DK)
+        style.configure("Dark.TNotebook", background=self.PANEL,
+                        borderwidth=0, bordercolor=self.SEP,
+                        lightcolor=self.PANEL, darkcolor=self.PANEL,
+                        tabmargins=(0, 0, 0, 0))
+        style.configure("Dark.TNotebook.Tab", background=self.CARD_BG,
+                        foreground=self.FG_MID, padding=(16, 6),
+                        font=(FONT, 9, "bold"), bordercolor=self.SEP,
+                        lightcolor=self.CARD_BG, darkcolor=self.CARD_BG)
+        style.map("Dark.TNotebook.Tab",
+                  background=[("selected", self.PANEL),
+                              ("active", self.SEP)],
+                  foreground=[("selected", self.ORANGE),
+                              ("active", self.FG)],
+                  lightcolor=[("selected", self.ORANGE)],
+                  expand=[("selected", (0, 0, 0, 0))])
         style.configure("Vertical.TScrollbar", background=self.SEP,
                         troughcolor=self.CARD_BG, bordercolor=self.CARD_BG,
                         arrowcolor=self.FG_MID, lightcolor=self.SEP,
@@ -349,20 +437,45 @@ class HawkSightApp(tk.Tk):
     # ── Keyboard shortcuts ────────────────────────────────────────────────────
 
     def _bind_keys(self):
-        # Each shortcut presses its button; invoke() does nothing while the
-        # button is disabled. Bind both cases so Caps Lock doesn't matter.
-        # S only starts and X only stops, both through the Start/Stop button.
-        for key, running in (("s", False), ("x", True)):
-            for k in (key, key.upper()):
-                self.bind(f"<{k}>", lambda _, r=running:
-                          self._controller.is_running == r
-                          and self._btn_power.invoke())
-        for key, button in (("p", self._btn_shot), ("r", self._btn_replay),
-                            ("c", self._btn_continue)):
-            for k in (key, key.upper()):
-                self.bind(f"<{k}>", lambda _, b=button: b.invoke())
-        self.bind("<F9>", lambda _: self._toggle_fullscreen())
         self.bind("<Escape>", lambda _: self._exit_fullscreen())
+        try:
+            self._apply_keys()
+        except tk.TclError:          # a saved key Tk doesn't know
+            self._keys = dict(DEFAULT_KEYS)
+            self._apply_keys()
+
+    def _key_actions(self) -> dict:
+        # Each shortcut presses its button; invoke() does nothing while the
+        # button is disabled. The Start key only starts and the Stop key only
+        # stops, both through the Start/Stop button.
+        def running():
+            return self._controller.is_running
+        return {
+            "start":      lambda: not running() and self._btn_power.invoke(),
+            "stop":       lambda: running() and self._btn_power.invoke(),
+            "shot":       self._btn_shot.invoke,
+            "replay":     self._btn_replay.invoke,
+            "continue":   self._btn_continue.invoke,
+            "fullscreen": self._toggle_fullscreen,
+        }
+
+    def _apply_keys(self):
+        """(Re)bind every shortcut to self._keys; takes effect at once."""
+        for seq in self._bound_keys:
+            self.unbind(seq)
+        self._bound_keys = []
+        actions = self._key_actions()
+        for action, key in self._keys.items():
+            # Bind both cases of a letter so Caps Lock doesn't matter.
+            # "<KeyPress-1>", not "<1>", which would mean mouse button 1.
+            for k in {key, key.upper()} if len(key) == 1 else {key}:
+                seq = f"<KeyPress-{k}>"
+                self.bind(seq, lambda _, f=actions[action]: f())
+                self._bound_keys.append(seq)
+        self._sv_keys.set("Keys:   " + "    ".join(
+            f"{key_name(self._keys[a])} = {n}" for a, n, _ in SHORTCUTS))
+        for action, btn in self._key_buttons.items():
+            btn.config(text=key_name(self._keys[action]))
 
     def _toggle_fullscreen(self):
         self._is_fullscreen = not self._is_fullscreen
@@ -396,12 +509,6 @@ class HawkSightApp(tk.Tk):
         inner = tk.Frame(hdr, bg=self.HEADER)
         inner.pack(fill=tk.BOTH, expand=True, padx=S4, pady=S2)
 
-        # Second row: the settings, side by side, above the orange line.
-        tk.Frame(hdr, bg=self.SEP, height=1).pack(fill=tk.X, padx=S4)
-        strip = tk.Frame(hdr, bg=self.HEADER)
-        strip.pack(fill=tk.X, padx=S4, pady=S2)
-        self._build_settings(strip)
-
         # Logo image
         self._hdr_logo = None
         try:
@@ -412,7 +519,7 @@ class HawkSightApp(tk.Tk):
         except Exception:
             pass
 
-        # Brand name + subtitle
+        # Brand name
         brand = tk.Frame(inner, bg=self.HEADER)
         brand.pack(side=tk.LEFT)
 
@@ -422,10 +529,6 @@ class HawkSightApp(tk.Tk):
                  bg=self.HEADER, fg=self.ORANGE).pack(side=tk.LEFT)
         tk.Label(name_row, text="SIGHT", font=(FONT, 20, "bold"),
                  bg=self.HEADER, fg=self.FG).pack(side=tk.LEFT)
-
-        tk.Label(brand, text="Spots gas cylinders on camera",
-                 font=(FONT, 9), bg=self.HEADER,
-                 fg=self.FG_MID).pack(anchor=tk.W)
 
         # Right side: FPS counter + status badge
         right = tk.Frame(inner, bg=self.HEADER)
@@ -448,10 +551,16 @@ class HawkSightApp(tk.Tk):
                                     self._on_snapshot, **pill)
         self._btn_shot.pack(side=tk.LEFT, padx=(0, S3))
         self._btn_replay = PillButton(
-            tools, f"⏪  Replay last {REPLAY_SECONDS}s", self._on_replay, **pill)
+            tools, self._replay_text(self._replay_seconds), self._on_replay,
+            fit=(self._replay_text(REPLAY_MAX),), **pill)
         self._btn_replay.pack(side=tk.LEFT)
         self._btn_shot.set_enabled(False)
         self._btn_replay.set_enabled(False)
+
+        self._btn_settings = PillButton(right, "⚙", self._open_settings,
+                                        **dict(pill, font=(FONT, 13), padx=10, pady=4))
+        self._btn_settings.pack(side=tk.RIGHT, padx=(S4 * 2, 0))
+        self._build_settings_window()
 
         fps_blk = tk.Frame(right, bg=self.HEADER)
         fps_blk.pack(side=tk.LEFT, padx=(0, S4 * 2))
@@ -487,8 +596,8 @@ class HawkSightApp(tk.Tk):
             side=tk.LEFT, padx=(S4, 0), pady=S1
         )
 
-        tk.Label(bar,
-                 text="Keys:   S = Start    X = Stop    P = Screenshot    R = Replay    C = Continue live    F9 = Full screen",
+        self._sv_keys = tk.StringVar()    # filled in by _apply_keys
+        tk.Label(bar, textvariable=self._sv_keys,
                  font=(FONT, 9), bg=self.HEADER,
                  fg=self.FG_DIM).pack(side=tk.LEFT, padx=S4 * 2)
 
@@ -590,58 +699,279 @@ class HawkSightApp(tk.Tk):
         else:
             self._on_start()
 
-    # ── Settings ──────────────────────────────────────────────────────────────
+    # ── Settings window ───────────────────────────────────────────────────────
+    # Built once and hidden; ⚙ shows it and Close hides it, so there is only
+    # ever one copy and the controls keep working while it is closed.
 
-    def _build_settings(self, bar):
-        S1, S2, S4 = self.S1, self.S2, self.S4
-        bg = self.HEADER
+    def _build_settings_window(self):
+        S1, S2, S3, S4 = self.S1, self.S2, self.S3, self.S4
+        bg = self.PANEL
+        win = tk.Toplevel(self, bg=bg)
+        win.withdraw()
+        win.title("Settings")
+        win.resizable(False, False)
+        win.transient(self)          # stays above the main window
+        win.protocol("WM_DELETE_WINDOW", self._close_settings)
+        try:
+            win.iconbitmap(str(LOGO_ICO))
+        except Exception:
+            pass
+        self._settings = win
+        win.bind("<KeyPress>", self._on_capture_key)
 
-        def label(text):
-            tk.Label(bar, text=text, font=(FONT, 9), bg=bg,
-                     fg=self.FG_MID).pack(side=tk.LEFT, padx=(0, S2))
+        nb = ttk.Notebook(win, style="Dark.TNotebook")
+        nb.pack(fill=tk.BOTH, expand=True, padx=S4, pady=(S3, 0))
+        nb.bind("<<NotebookTabChanged>>", lambda _: self._cancel_capture())
+        self._settings_tabs = nb
+        body = tk.Frame(nb, bg=bg)
+        nb.add(body, text="General", padding=S4)
+
+        def row(r, text):
+            tk.Label(body, text=text, font=(FONT, 9), bg=bg, fg=self.FG_MID,
+                     anchor=tk.W).grid(row=r, column=0, sticky=tk.W,
+                                       padx=(0, S4), pady=S2)
+            cell = tk.Frame(body, bg=bg)
+            cell.grid(row=r, column=1, sticky=tk.W, pady=S2)
+            return cell
 
         # Detection model dropdown
-        label("What to look for")
+        cell = row(0, "What to look for")
         self._model_keys = available_model_keys()
         self._sv_model = tk.StringVar(value=MODEL_LABELS[self._model_key])
         self._cmb_model = ttk.Combobox(
-            bar, textvariable=self._sv_model, state="readonly", width=28,
+            cell, textvariable=self._sv_model, state="readonly", width=28,
             values=[MODEL_LABELS[k] for k in self._model_keys],
             style="Dark.TCombobox", font=(FONT, 9),
         )
-        self._cmb_model.pack(side=tk.LEFT, padx=(0, S4 * 2))
+        self._cmb_model.pack(side=tk.LEFT)
         self._cmb_model.bind("<<ComboboxSelected>>", self._on_model_selected)
 
         # Camera dropdown + rescan button
-        label("Camera")
+        cell = row(1, "Camera")
         self._sv_camera = tk.StringVar(value="Scanning for cameras…")
         self._cmb_camera = ttk.Combobox(
-            bar, textvariable=self._sv_camera, state=tk.DISABLED, width=18,
+            cell, textvariable=self._sv_camera, state=tk.DISABLED, width=18,
             style="Dark.TCombobox", font=(FONT, 9),
         )
         self._cmb_camera.pack(side=tk.LEFT)
         self._cmb_camera.bind("<<ComboboxSelected>>", self._on_camera_selected)
         self._btn_rescan = tk.Button(
-            bar, text="⟳ Find cameras", font=(FONT, 9),
+            cell, text="⟳ Find cameras", font=(FONT, 9),
             bg=self.CARD_BG, fg=self.FG,
             disabledforeground=self.FG_DIM,
             activebackground=self.SEP, activeforeground=self.ORANGE_LT,
             relief=tk.FLAT, bd=0, cursor="hand2", padx=S2,
             command=self._scan_cameras,
         )
-        self._btn_rescan.pack(side=tk.LEFT, fill=tk.Y, padx=(S1, S4 * 2))
+        self._btn_rescan.pack(side=tk.LEFT, fill=tk.Y, padx=(S1, 0))
 
         # Confidence slider
-        label("How sure before it alerts")
+        cell = row(2, "How sure before it alerts")
         self._sv_conf = tk.DoubleVar(value=DEFAULT_CONF)
         ttk.Scale(
-            bar, from_=0.05, to=0.95, orient=tk.HORIZONTAL, length=160,
+            cell, from_=0.05, to=0.95, orient=tk.HORIZONTAL, length=160,
             variable=self._sv_conf, command=self._on_conf_change,
         ).pack(side=tk.LEFT)
-        self._lbl_conf = tk.Label(bar, text=f"{DEFAULT_CONF:.0%}",
+        self._lbl_conf = tk.Label(cell, text=f"{DEFAULT_CONF:.0%}",
                                   font=(FONT, 9, "bold"),
                                   bg=bg, fg=self.ORANGE)
         self._lbl_conf.pack(side=tk.LEFT, padx=(S2, 0))
+
+        # Replay time: − slider + and the value
+        cell = row(3, "Replay time")
+        step = dict(font=(FONT, 10, "bold"), width=2,
+                    bg=self.CARD_BG, fg=self.FG, disabledforeground=self.FG_DIM,
+                    activebackground=self.SEP, activeforeground=self.ORANGE_LT,
+                    relief=tk.FLAT, bd=0, cursor="hand2")
+        self._btn_replay_less = tk.Button(
+            cell, text="−", command=lambda: self._step_replay(-1), **step)
+        self._btn_replay_less.pack(side=tk.LEFT, fill=tk.Y, padx=(0, S1))
+        self._sv_replay = tk.DoubleVar(value=self._replay_seconds)
+        ttk.Scale(
+            cell, from_=REPLAY_MIN, to=REPLAY_MAX, orient=tk.HORIZONTAL,
+            length=120, variable=self._sv_replay,
+            command=lambda _: self._set_replay_seconds(self._sv_replay.get()),
+        ).pack(side=tk.LEFT)
+        self._btn_replay_more = tk.Button(
+            cell, text="+", command=lambda: self._step_replay(1), **step)
+        self._btn_replay_more.pack(side=tk.LEFT, fill=tk.Y, padx=(S1, 0))
+        self._lbl_replay = tk.Label(cell, font=(FONT, 9, "bold"),
+                                    bg=bg, fg=self.ORANGE)
+        self._lbl_replay.pack(side=tk.LEFT, padx=(S2, 0))
+        self._set_replay_seconds(self._replay_seconds)
+
+        self._build_controls_tab(nb)
+
+        # Close
+        foot = tk.Frame(win, bg=bg)
+        foot.pack(fill=tk.X, padx=S4, pady=S3)
+        self._btn_settings_close = PillButton(
+            foot, "Close", self._close_settings, parent_bg=bg,
+            bg=self.CARD_BG, fg=self.FG, hover_bg=self.ORANGE,
+            hover_fg="white", off_bg=self.PANEL, off_fg="#77777a")
+        self._btn_settings_close.pack(side=tk.RIGHT)
+
+    @property
+    def settings_open(self) -> bool:
+        return self._settings.state() != "withdrawn"
+
+    def _open_settings(self):
+        win = self._settings
+        if not self.settings_open:
+            # Centre it under the top bar of the main window.
+            win.update_idletasks()
+            x = self.winfo_rootx() + (self.winfo_width() - win.winfo_reqwidth()) // 2
+            y = self.winfo_rooty() + 90
+            win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+            win.deiconify()
+        win.lift()
+        win.focus_set()
+
+    def _close_settings(self):
+        self._cancel_capture()
+        self._settings.withdraw()
+
+    def _save_prefs(self):
+        try:
+            save_settings(self._prefs)
+        except OSError as exc:
+            self._log_write(f"⚠  Could not save settings: {exc}", "warn")
+
+    # ── Controls tab (keyboard shortcuts) ─────────────────────────────────────
+
+    KEY_WARN = "#e8705f"
+
+    def _build_controls_tab(self, nb):
+        S1, S2, S3, S4 = self.S1, self.S2, self.S3, self.S4
+        bg = self.PANEL
+        tab = tk.Frame(nb, bg=bg)
+        nb.add(tab, text="Controls", padding=S4)
+        tab.columnconfigure(1, weight=1)
+
+        tk.Label(tab, text="Click a key, then press the new one. Esc cancels.",
+                 font=(FONT, 9), bg=bg, fg=self.FG_DIM).grid(
+            row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, S2))
+
+        key_look = dict(font=(FONT, 9, "bold"), width=14, bg=self.CARD_BG,
+                        fg=self.FG, activebackground=self.SEP,
+                        activeforeground=self.ORANGE_LT, relief=tk.FLAT,
+                        bd=0, cursor="hand2")
+        self._key_buttons: dict[str, tk.Button] = {}
+        for r, (action, name, _) in enumerate(SHORTCUTS, start=1):
+            tk.Label(tab, text=name, font=(FONT, 9), bg=bg,
+                     fg=self.FG_MID).grid(row=r, column=0, sticky=tk.W,
+                                          padx=(0, S4), pady=S1)
+            btn = tk.Button(tab, text=key_name(self._keys[action]),
+                            command=lambda a=action: self._start_capture(a),
+                            **key_look)
+            btn.grid(row=r, column=1, sticky=tk.E, pady=S1, ipady=2)
+            self._key_buttons[action] = btn
+
+        r = len(SHORTCUTS) + 1
+        tk.Label(tab, text="Exit full screen", font=(FONT, 9), bg=bg,
+                 fg=self.FG_MID).grid(row=r, column=0, sticky=tk.W, pady=S1)
+        tk.Label(tab, text="Esc (fixed)", font=(FONT, 9), width=14,
+                 bg=bg, fg=self.FG_DIM).grid(row=r, column=1, sticky=tk.E,
+                                             pady=S1)
+
+        self._lbl_key_msg = tk.Label(tab, text="", font=(FONT, 9), bg=bg,
+                                     fg=self.FG_MID, anchor=tk.W,
+                                     justify=tk.LEFT, wraplength=330)
+        self._lbl_key_msg.grid(row=r + 1, column=0, columnspan=2,
+                               sticky=tk.W, pady=(S2, 0))
+        self._btn_keys_reset = tk.Button(
+            tab, text="Reset to defaults", font=(FONT, 9),
+            bg=self.CARD_BG, fg=self.FG,
+            activebackground=self.SEP, activeforeground=self.ORANGE_LT,
+            relief=tk.FLAT, bd=0, cursor="hand2", padx=S2,
+            command=self._reset_keys)
+        self._btn_keys_reset.grid(row=r + 2, column=0, sticky=tk.W,
+                                  pady=(S2, 0), ipady=2)
+
+    def _key_message(self, text: str, warn: bool = False):
+        self._lbl_key_msg.config(text=text,
+                                 fg=self.KEY_WARN if warn else self.FG_MID)
+
+    def _start_capture(self, action: str):
+        self._cancel_capture()
+        self._capturing = action
+        self._key_buttons[action].config(text="Press a key…",
+                                         fg=self.ORANGE_LT)
+        self._key_message("")
+        self._settings.focus_force()   # the next key goes to this window
+
+    def _cancel_capture(self):
+        action, self._capturing = self._capturing, None
+        if action:
+            self._key_buttons[action].config(
+                text=key_name(self._keys[action]), fg=self.FG)
+
+    def _on_capture_key(self, event):
+        action = self._capturing
+        if action is None:
+            return None
+        if event.keysym in IGNORED_KEYS:
+            return "break"             # Shift, Ctrl, …: keep waiting
+        self._cancel_capture()
+        if event.keysym == "Escape":
+            return "break"
+        key  = norm_key(event.keysym)
+        name = SHORTCUT_NAMES[action]
+        other = next((a for a, k in self._keys.items()
+                      if k == key and a != action), None)
+        if other:
+            self._key_message(f"⚠  {key_name(key)} is already used for "
+                              f"{SHORTCUT_NAMES[other]}. Not changed.",
+                              warn=True)
+            return "break"
+        old, self._keys[action] = self._keys[action], key
+        try:
+            self._apply_keys()
+        except tk.TclError:
+            self._keys[action] = old
+            self._apply_keys()
+            self._key_message(f"⚠  {key_name(key)} can't be used as a "
+                              "shortcut. Not changed.", warn=True)
+            return "break"
+        self._prefs["keys"] = dict(self._keys)
+        self._save_prefs()
+        self._key_message(f"{name} is now {key_name(key)}.")
+        return "break"
+
+    def _reset_keys(self):
+        self._cancel_capture()
+        self._keys = dict(DEFAULT_KEYS)
+        self._apply_keys()
+        self._prefs.pop("keys", None)
+        self._save_prefs()
+        self._key_message("Keys reset to defaults.")
+
+    # ── Replay time ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _replay_text(seconds: int) -> str:
+        return f"⏪  Replay last {seconds}s"
+
+    def _step_replay(self, direction: int):
+        self._set_replay_seconds(self._replay_seconds + direction * REPLAY_STEP)
+
+    def _set_replay_seconds(self, value):
+        """Snap to 5 s steps, update the controls, and on a change apply it
+        to the replay at once and remember it for next time."""
+        v = clean_replay_seconds(value)
+        self._sv_replay.set(v)
+        self._lbl_replay.config(text=f"{v} s")
+        self._btn_replay_less.config(
+            state=tk.NORMAL if v > REPLAY_MIN else tk.DISABLED)
+        self._btn_replay_more.config(
+            state=tk.NORMAL if v < REPLAY_MAX else tk.DISABLED)
+        if v == self._replay_seconds:
+            return
+        self._replay_seconds = v
+        self._replay.seconds = v
+        self._btn_replay.set_look(self._replay_text(v))
+        self._prefs["replay_seconds"] = v
+        self._save_prefs()
 
     # ── Last screenshot preview ───────────────────────────────────────────────
 
@@ -865,14 +1195,15 @@ class HawkSightApp(tk.Tk):
                 self._sv_status.set(status)
                 hint = ("Plug in a camera, or turn on the laptop camera "
                         "(camera key or privacy shutter), then press "
-                        "⟳ Find cameras.")
+                        "⟳ Find cameras in ⚙ Settings.")
             elif status == "Camera problem":
                 hint = ("Close other apps that use the camera (Teams, Zoom), "
                         "then press Start again.")
             elif "download" in message:
                 hint = "Check the internet connection, then press Start again."
             else:
-                hint = "Try the other choice under “What to look for”."
+                hint = ("Open ⚙ Settings and try the other choice under "
+                        "“What to look for”.")
             self._show_idle(f"⚠  {status}", hint, "#e8705f")
 
     def _on_stop(self):

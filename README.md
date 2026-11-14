@@ -4,8 +4,9 @@ HawkSight watches a live camera feed and alerts you when it sees a gas cylinder.
 It uses a YOLO object-detection model and comes in two forms:
 
 - **Desktop app** (`hawksight_app.py`): live video with green boxes, a red
-  detection light with "How sure", screenshots, a 15-second replay, camera and
-  model dropdowns, and a detection log.
+  detection light with "How sure", screenshots, a replay of the last 5–60
+  seconds, a ⚙ Settings window (camera, model, confidence and replay time),
+  and a detection log.
 - **Command-line tool** (`hawksight.py`): a plain OpenCV preview window.
 
 ## Project layout
@@ -80,6 +81,13 @@ the desktop app with the `.venv` Python.
 
 ## Using the desktop app
 
+Click the **⚙** icon at the top right to open **Settings**. It is a small
+window that stays above the app, with two tabs: **General** holds the settings
+below (steps 1–3, plus **Replay time**) and **Controls** holds the keyboard
+shortcuts (see [Keyboard shortcuts](#keyboard-shortcuts)). Clicking ⚙ again
+brings the same window back to the front, and **Close** hides it. The settings
+keep their values while the window is closed.
+
 1. Under **Camera**, pick a camera. HawkSight looks for cameras when it opens and
    lists each one as "Camera 0", "Camera 1", … (the number Windows gives it).
    Camera 0 is shown as "(laptop)" because on a laptop it is the built-in camera.
@@ -94,34 +102,53 @@ the desktop app with the `.venv` Python.
    COCO "bottle" class as a stand-in for cylinders. This choice is locked while
    the camera is on; press Stop to change it.
 3. **How sure before it alerts** sets the confidence threshold (default 65 %).
+   **Replay time** sets how many seconds Replay keeps: 5 to 60 in steps of 5
+   (default 15), with the slider or the **−** / **+** buttons. It applies at
+   once (a shorter time drops the oldest footage right away) and is remembered
+   in `settings.json` next to the app (git-ignored). Delete that file to go back
+   to 15 s and the default keys.
 4. Press the green **▶ Start** button in the top bar (or `S`). The camera takes
    a few seconds to open; then the button turns into a red **■ Stop** (or `X`).
+
+### Keyboard shortcuts
+
+These are the default keys. The status bar always shows the current ones.
 
 | Key | Action |
 |-----|--------|
 | `S` | Start |
 | `X` | Stop |
 | `P` | Screenshot while the camera is on, saved to `snapshots/` (git-ignored) |
-| `R` | Replay the last 15 seconds |
+| `R` | Replay the last 15 seconds (set under **Replay time**) |
 | `C` | Continue live (end the replay) |
 | `F9` | Toggle full screen |
-| `Esc` | Exit full screen |
+| `Esc` | Exit full screen (fixed) |
+
+To change a key, open **⚙ Settings › Controls** and click the key next to an
+action. It shows "Press a key…"; the next key you press becomes the new
+shortcut and works right away. **Esc** cancels; Shift, Ctrl and Alt on their
+own are ignored. A key already used by another action is refused with a
+warning (a letter counts as the same key in upper and lower case). **Reset to
+defaults** puts every key back. Changed keys are saved in `settings.json` and
+still work with Caps Lock on. As before, a shortcut does nothing while its
+button is greyed out. Esc can't be changed because it cancels a key change.
 
 Two buttons at the top of the window:
 - **◉ Screenshot** saves the current frame (with its boxes) to `snapshots/`.
   It works while the camera is on, and the status bar confirms each save.
   The newest screenshot also appears at the bottom right of the sidebar under
   a **Screenshot** title, with the time it was taken; click it to open it.
-- **⏪ Replay last 15s** plays the last 15 seconds in the main video area, at
-  their real speed, with a red "REPLAY 0:05 / 0:15" tag. It loops until you
-  press the big green **▶ CONTINUE LIVE** button that appears in the sidebar
-  under "Show log" (or `C`).
+- **⏪ Replay last 15s** plays the last 15 seconds (or your **Replay time**)
+  in the main video area, at their real speed, with a red "REPLAY 0:05 / 0:15"
+  tag. It loops until you press the big green **▶ CONTINUE LIVE** button that
+  appears in the sidebar under "Show log" (or `C`).
   Detection keeps running in the background during a replay. Replay still works
   after Stop and starts fresh on the next Start. It keeps only the frames the
   detector processed, so on a slow PC (low FPS) it will look choppy.
 
-The settings sit in a row in the top bar, under the logo: **What to look for**,
-**Camera** with **⟳ Find cameras**, and **How sure before it alerts**.
+The top bar holds the logo, **▶ Start / ■ Stop**, **◉ Screenshot**,
+**⏪ Replay**, the FPS and camera status, and **⚙** (Settings). Settings
+itself has no keyboard shortcut.
 
 The sidebar has these parts, from the top:
 - **Light + How sure:** a small light that blinks red while a gas cylinder is

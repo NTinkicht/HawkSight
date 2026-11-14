@@ -1,5 +1,6 @@
 """GUI tests for HawkSightApp. Skipped when Tk can't open a window."""
 
+import json
 import tempfile
 import time
 import tkinter as tk
@@ -52,6 +53,15 @@ class AppTestCase(unittest.TestCase):
                                     lambda assume_present=(): list(self.CAMERAS))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Never read or write the real settings.json.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.settings_file = Path(tmp.name) / "settings.json"
+        self.write_settings()
+        patcher = mock.patch.object(hawksight_app, "SETTINGS_FILE",
+                                    self.settings_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         try:
             self.app = HawkSightApp()
         except tk.TclError as exc:
@@ -61,6 +71,9 @@ class AppTestCase(unittest.TestCase):
 
     def tearDown(self):
         self.app.on_close()
+
+    def write_settings(self):
+        """Override to start the app with a saved settings file."""
 
     def log_text(self):
         return self.app._log.get("1.0", tk.END)
@@ -72,6 +85,14 @@ class StartupTest(AppTestCase):
         self.assertTrue(self.app._btn_power.enabled)
         self.assertEqual(self.app._btn_power.text, "▶  Start")
 
+    def test_header_has_no_subtitle(self):
+        def texts(widget):
+            if isinstance(widget, tk.Label):
+                yield widget.cget("text")
+            for child in widget.winfo_children():
+                yield from texts(child)
+        self.assertNotIn("Spots gas cylinders on camera", list(texts(self.app)))
+
     def test_power_button_sits_just_left_of_screenshot(self):
         tools = self.app._btn_shot.master
         self.assertIs(self.app._btn_power.master, tools)
@@ -80,6 +101,246 @@ class StartupTest(AppTestCase):
                          order.index(self.app._btn_shot))
         self.assertEqual(self.app._btn_power["height"],
                          self.app._btn_shot["height"])
+
+
+class SettingsWindowTest(AppTestCase):
+    def settings_windows(self):
+        return [w for w in self.app.winfo_children()
+                if isinstance(w, tk.Toplevel)]
+
+    def test_settings_controls_live_in_the_settings_window(self):
+        app = self.app
+        for widget in (app._cmb_model, app._cmb_camera, app._btn_rescan,
+                       app._lbl_conf):
+            self.assertIs(widget.winfo_toplevel(), app._settings)
+
+    def test_settings_is_hidden_until_the_gear_is_clicked(self):
+        app = self.app
+        self.assertFalse(app.settings_open)
+        app._btn_settings.invoke()
+        app.update()
+        self.assertTrue(app.settings_open)
+        self.assertEqual(str(app._settings.transient()), str(app))
+
+    def test_only_one_settings_window_and_close_hides_it(self):
+        app = self.app
+        app._btn_settings.invoke()
+        app._btn_settings.invoke()
+        app.update()
+        self.assertEqual(len(self.settings_windows()), 1)
+        app._btn_settings_close.invoke()
+        app.update()
+        self.assertFalse(app.settings_open)
+        app._btn_settings.invoke()
+        app.update()
+        self.assertTrue(app.settings_open)
+        self.assertEqual(len(self.settings_windows()), 1)
+
+    def test_s_key_still_starts_and_does_not_open_settings(self):
+        def broken_load():
+            raise RuntimeError("no model in tests")
+        self.app._model.load = broken_load
+        self.app.focus_force()
+        self.app.update()
+        self.app.event_generate("<KeyPress-s>")
+        self.app.update()
+        self.assertFalse(self.app.settings_open)
+        self.assertNotEqual(self.app._sv_status.get(), "Ready")
+        _pump_until(self.app, lambda: self.app._btn_power.enabled)
+
+    def test_confidence_slider_changes_threshold_live(self):
+        app = self.app
+        with mock.patch.object(type(app._model), "is_loaded",
+                               new_callable=mock.PropertyMock,
+                               return_value=True):
+            app._sv_conf.set(0.4)
+            app._on_conf_change()
+        self.assertEqual(app._lbl_conf["text"], "40%")
+        self.assertAlmostEqual(app._model.conf, 0.4)
+
+
+class ReplayTimeTest(AppTestCase):
+    def saved(self):
+        return json.loads(self.settings_file.read_text(encoding="utf-8"))
+
+    def test_defaults_to_15_seconds_without_a_settings_file(self):
+        app = self.app
+        self.assertEqual(app._replay.seconds, 15)
+        self.assertEqual(app._lbl_replay["text"], "15 s")
+        self.assertEqual(app._btn_replay.text, "⏪  Replay last 15s")
+        self.assertIs(app._lbl_replay.winfo_toplevel(), app._settings)
+        self.assertFalse(self.settings_file.exists())
+
+    def test_plus_and_minus_change_it_at_once_and_save_it(self):
+        app = self.app
+        app._btn_replay_more.invoke()
+        self.assertEqual(app._replay.seconds, 20)
+        self.assertEqual(app._lbl_replay["text"], "20 s")
+        self.assertEqual(app._btn_replay.text, "⏪  Replay last 20s")
+        self.assertEqual(self.saved(), {"replay_seconds": 20})
+        app._btn_replay_less.invoke()
+        app._btn_replay_less.invoke()
+        self.assertEqual(app._replay.seconds, 10)
+        self.assertEqual(self.saved(), {"replay_seconds": 10})
+
+    def test_slider_snaps_to_5_second_steps(self):
+        app = self.app
+        app._set_replay_seconds(37.4)
+        self.assertEqual(app._replay.seconds, 35)
+        self.assertEqual(app._sv_replay.get(), 35)
+
+    def test_buttons_stop_at_5_and_60(self):
+        app = self.app
+        app._set_replay_seconds(5)
+        self.assertEqual(str(app._btn_replay_less["state"]), tk.DISABLED)
+        app._btn_replay_less.invoke()
+        self.assertEqual(app._replay.seconds, 5)
+        app._set_replay_seconds(60)
+        self.assertEqual(str(app._btn_replay_more["state"]), tk.DISABLED)
+        self.assertEqual(str(app._btn_replay_less["state"]), tk.NORMAL)
+
+
+class SavedReplayTimeTest(AppTestCase):
+    def write_settings(self):
+        self.settings_file.write_text('{"replay_seconds": 45}', encoding="utf-8")
+
+    def test_saved_value_is_used_when_the_app_opens(self):
+        self.assertEqual(self.app._replay.seconds, 45)
+        self.assertEqual(self.app._lbl_replay["text"], "45 s")
+        self.assertEqual(self.app._btn_replay.text, "⏪  Replay last 45s")
+
+
+class BrokenSettingsFileTest(AppTestCase):
+    def write_settings(self):
+        self.settings_file.write_text("not json {", encoding="utf-8")
+
+    def test_bad_file_falls_back_to_15_and_is_fixed_on_next_change(self):
+        self.assertEqual(self.app._replay.seconds, 15)
+        self.app._btn_replay_more.invoke()
+        self.assertEqual(json.loads(self.settings_file.read_text()),
+                         {"replay_seconds": 20})
+
+    def test_out_of_range_values_are_clamped(self):
+        for raw, want in ((999, 60), (-3, 5), ("abc", 15), (None, 15),
+                          (float("inf"), 15), (22, 20)):
+            self.assertEqual(hawksight_app.clean_replay_seconds(raw), want, raw)
+
+
+class ControlsTabTest(AppTestCase):
+    def setUp(self):
+        super().setUp()
+        self.app._btn_settings.invoke()
+        self.app._settings_tabs.select(1)
+        self.app.update()
+
+    def press_main(self, key):
+        self.app.focus_force()
+        self.app.update()
+        self.app.event_generate(f"<KeyPress-{key}>")
+        self.app.update()
+
+    def rebind(self, action, key):
+        """Click the action's key button, then press `key`."""
+        self.app._key_buttons[action].invoke()
+        self.assertEqual(self.app._key_buttons[action]["text"], "Press a key…")
+        self.app._settings.focus_force()
+        self.app.update()
+        self.app._settings.event_generate(f"<KeyPress-{key}>")
+        self.app.update()
+
+    def saved(self):
+        return json.loads(self.settings_file.read_text(encoding="utf-8"))
+
+    def test_lists_every_shortcut_with_its_key(self):
+        shown = {a: b["text"] for a, b in self.app._key_buttons.items()}
+        self.assertEqual(shown, {"start": "S", "stop": "X", "shot": "P",
+                                 "replay": "R", "continue": "C",
+                                 "fullscreen": "F9"})
+        self.assertIs(self.app._key_buttons["shot"].winfo_toplevel(),
+                      self.app._settings)
+
+    def test_new_key_works_at_once_with_caps_lock_and_is_saved(self):
+        with mock.patch.object(self.app._btn_shot, "invoke") as shot:
+            self.rebind("shot", "k")
+            self.assertEqual(self.app._key_buttons["shot"]["text"], "K")
+            self.assertIn("Screenshot is now K", self.app._lbl_key_msg["text"])
+            self.press_main("k")
+            self.press_main("K")                   # Caps Lock on
+            self.assertEqual(shot.call_count, 2)
+            self.press_main("p")                   # the old key is free now
+            self.assertEqual(shot.call_count, 2)
+        self.assertEqual(self.saved()["keys"]["shot"], "k")
+        self.assertIn("K = Screenshot", self.app._sv_keys.get())
+
+    def test_new_key_still_respects_a_disabled_button(self):
+        self.rebind("shot", "k")
+        self.app._last_frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(hawksight_app, "SNAP_DIR", Path(tmp)):
+            self.press_main("k")                   # camera is off
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.app._btn_shot.set_enabled(True)   # sanity: the key is live
+            self.press_main("k")
+            self.assertEqual(len(list(Path(tmp).iterdir())), 1)
+
+    def test_key_used_by_another_action_is_refused(self):
+        self.rebind("shot", "x")
+        self.assertIn("X is already used for Stop", self.app._lbl_key_msg["text"])
+        self.assertEqual(self.app._keys["shot"], "p")
+        self.assertEqual(self.app._key_buttons["shot"]["text"], "P")
+        self.assertFalse(self.settings_file.exists())
+
+    def test_caps_lock_letter_counts_as_the_same_key(self):
+        self.rebind("shot", "X")
+        self.assertIn("already used for Stop", self.app._lbl_key_msg["text"])
+        self.assertEqual(self.app._keys["shot"], "p")
+
+    def test_escape_cancels_and_modifiers_keep_waiting(self):
+        self.app._key_buttons["shot"].invoke()
+        self.app._settings.focus_force()
+        self.app.update()
+        self.app._settings.event_generate("<KeyPress-Shift_L>")
+        self.assertEqual(self.app._key_buttons["shot"]["text"], "Press a key…")
+        self.app._settings.event_generate("<KeyPress-Escape>")
+        self.app.update()
+        self.assertEqual(self.app._key_buttons["shot"]["text"], "P")
+        self.assertIsNone(self.app._capturing)
+        self.assertEqual(self.app._keys, hawksight_app.DEFAULT_KEYS)
+
+    def test_reset_to_defaults(self):
+        self.rebind("shot", "k")
+        self.rebind("fullscreen", "F2")
+        self.app._btn_keys_reset.invoke()
+        self.assertEqual(self.app._keys, hawksight_app.DEFAULT_KEYS)
+        self.assertEqual(self.app._key_buttons["shot"]["text"], "P")
+        self.assertEqual(self.app._key_buttons["fullscreen"]["text"], "F9")
+        self.assertNotIn("keys", self.saved())
+        with mock.patch.object(self.app, "_toggle_fullscreen") as full:
+            self.app._apply_keys()                 # rebind to the mock
+            self.press_main("F2")
+            full.assert_not_called()
+            self.press_main("F9")
+            full.assert_called_once()
+
+
+class SavedKeysTest(AppTestCase):
+    def write_settings(self):
+        self.settings_file.write_text('{"keys": {"shot": "k"}}',
+                                      encoding="utf-8")
+
+    def test_saved_keys_are_used_when_the_app_opens(self):
+        self.assertEqual(self.app._keys["shot"], "k")
+        self.assertEqual(self.app._key_buttons["shot"]["text"], "K")
+        self.assertIn("K = Screenshot", self.app._sv_keys.get())
+
+    def test_odd_saved_keys_fall_back_to_defaults(self):
+        clean = hawksight_app.clean_keys
+        defaults = hawksight_app.DEFAULT_KEYS
+        self.assertEqual(clean({"shot": "x"}), defaults)       # doubled
+        self.assertEqual(clean({"shot": "Escape"})["shot"], "p")
+        self.assertEqual(clean({"shot": 5})["shot"], "p")
+        self.assertEqual(clean("junk"), defaults)
+        self.assertEqual(clean({"shot": "K"})["shot"], "k")
 
 
 class ModelLoadFailureTest(AppTestCase):

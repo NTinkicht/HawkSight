@@ -100,6 +100,17 @@ class ReplayBufferTest(unittest.TestCase):
         self.assertEqual(times[0], 0.0)
         self.assertEqual(times[-1], 15.0)
 
+    def test_shorter_length_trims_at_once_and_longer_keeps_more(self):
+        buf = ReplayBuffer(seconds=15)
+        for t in range(16):                      # t = 0 .. 15
+            buf.add(np.zeros((10, 10, 3), np.uint8), t=float(t))
+        buf.seconds = 5
+        self.assertEqual(len(buf), 6)            # t = 10 .. 15, no new frame needed
+        buf.seconds = 30
+        for t in range(16, 41):
+            buf.add(np.zeros((10, 10, 3), np.uint8), t=float(t))
+        self.assertEqual(buf.duration, 30.0)     # t = 10 .. 40
+
     def test_frames_come_back_in_order_and_close_to_the_original(self):
         buf = ReplayBuffer(seconds=15)
         for t, value in enumerate((40, 120, 200)):

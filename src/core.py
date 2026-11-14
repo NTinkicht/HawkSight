@@ -282,9 +282,9 @@ class ReplayBuffer:
     MAX_WIDTH = 960
 
     def __init__(self, seconds: float, quality: int = 80):
-        self.seconds  = seconds
         self._quality = quality
         self._items: deque = deque()   # (timestamp, jpeg bytes)
+        self.seconds  = seconds
 
     def add(self, frame: np.ndarray, t: Optional[float] = None):
         t = time.monotonic() if t is None else t
@@ -297,7 +297,20 @@ class ReplayBuffer:
         if not ok:
             return
         self._items.append((t, jpg))
-        while t - self._items[0][0] > self.seconds:
+        self._trim()
+
+    @property
+    def seconds(self) -> float:
+        return self._seconds
+
+    @seconds.setter
+    def seconds(self, value: float):
+        """Takes effect at once: a shorter length drops the oldest frames now."""
+        self._seconds = value
+        self._trim()
+
+    def _trim(self):
+        while self._items and self._items[-1][0] - self._items[0][0] > self._seconds:
             self._items.popleft()
 
     def clear(self):

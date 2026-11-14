@@ -6,3 +6,5 @@ graphify-out/
 snapshots/
 # Stock weights, downloaded on first use
 yolov8n.pt
+# Remembered app choices (replay time)
+settings.json

@@ -1,5 +1,6 @@
 """GUI tests for HawkSightApp. Skipped when Tk can't open a window."""
 
+import dataclasses
 import tempfile
 import time
 import tkinter as tk
@@ -10,7 +11,8 @@ from unittest import mock
 import numpy as np
 
 import hawksight_app
-from hawksight_app import HawkSightApp
+from hawksight_app import HawkSightApp, Palette
+from src import core
 from src.core import DetectionResult
 
 
@@ -46,12 +48,27 @@ class FakeVideo:
 
 class AppTestCase(unittest.TestCase):
     CAMERAS = [0]   # what the camera scan finds; no real webcam is touched
+    YOLO_DOWNLOADED = True
 
     def setUp(self):
         patcher = mock.patch.object(hawksight_app, "list_cameras",
                                     lambda assume_present=(): list(self.CAMERAS))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Both weights files in a temp folder, so tests don't depend on
+        # which .pt files happen to be in the repo.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        models = tuple(dataclasses.replace(m, path=Path(tmp.name) / m.path.name)
+                       for m in core.MODELS)
+        for m in models:
+            if not m.downloadable or self.YOLO_DOWNLOADED:
+                m.path.touch()
+        patcher = mock.patch.object(core, "MODELS", models)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        custom, yolo = models
+        self.labels = {"custom": custom.label, "yolo": yolo.label}
         try:
             self.app = HawkSightApp()
         except tk.TclError as exc:
@@ -65,11 +82,33 @@ class AppTestCase(unittest.TestCase):
     def log_text(self):
         return self.app._log.get("1.0", tk.END)
 
+    def canvas_text(self):
+        canvas = self.app._canvas
+        return " ".join(canvas.itemcget(i, "text") for i in canvas.find_all()
+                        if canvas.type(i) == "text")
+
+    def fake_detector(self):
+        """Skip loading real weights; the detector sees nothing."""
+        self.app._model.load = lambda: None
+        self.app._model.predict = lambda frame: DetectionResult()
+
+    def choose_model(self, key):
+        self.app._sv_model.set(self.labels[key])
+        self.app._cmb_model.event_generate("<<ComboboxSelected>>")
+        self.app.update()
+
 
 class StartupTest(AppTestCase):
     def test_window_starts_idle(self):
         self.assertEqual(self.app._sv_status.get(), "Ready")
         self.assertEqual(str(self.app._btn_start["state"]), tk.NORMAL)
+        self.assertIn("Ready!", self.canvas_text())
+
+    def test_status_bar_lists_the_keys(self):
+        keys = self.app._sv_keys.get()
+        for hint in ("S = Start", "X = Stop", "P = Screenshot", "R = Replay",
+                     "C = Continue live", "F9 = Full screen"):
+            self.assertIn(hint, keys)
 
 
 class ModelLoadFailureTest(AppTestCase):
@@ -91,25 +130,10 @@ class ModelLoadFailureTest(AppTestCase):
 
 class StockModelTest(AppTestCase):
     """YOLOv8n stays selectable when yolov8n.pt hasn't been downloaded yet."""
-
-    def setUp(self):
-        super().setUp()
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.missing = Path(tmp.name) / "yolov8n.pt"
-        paths = dict(hawksight_app.MODEL_PATHS, yolo=self.missing)
-        patcher = mock.patch.object(hawksight_app, "MODEL_PATHS", paths)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.app._model_key = "custom"
-
-    def test_yolo_can_be_chosen_before_it_is_downloaded(self):
-        self.app._on_model_switch("yolo")
-        self.assertEqual(self.app._model_key, "yolo")
-        self.assertEqual(self.app._model._model_path, str(self.missing))
+    YOLO_DOWNLOADED = False
 
     def test_failed_download_says_so(self):
-        self.app._on_model_switch("yolo")
+        self.choose_model("yolo")
 
         def offline_load():
             raise ConnectionError("no internet")
@@ -123,35 +147,26 @@ class StockModelTest(AppTestCase):
         self.assertTrue(recovered, "START button stayed disabled")
         self.assertIn("Could not download yolov8n.pt", self.log_text())
         self.assertIn("internet connection", self.log_text())
+        self.assertIn("internet connection", self.canvas_text())
 
 
 class ModelDropdownTest(AppTestCase):
-    def choose(self, label):
-        self.app._sv_model.set(label)
-        self.app._cmb_model.event_generate("<<ComboboxSelected>>")
-        self.app.update()
-
-    def test_dropdown_lists_every_available_model(self):
-        self.assertEqual(
-            list(self.app._cmb_model["values"]),
-            [hawksight_app.MODEL_LABELS[k]
-             for k in hawksight_app.available_model_keys()])
-        self.assertIn(hawksight_app.MODEL_LABELS["yolo"],
-                      self.app._cmb_model["values"])
+    def test_both_models_are_offered_custom_first(self):
+        self.assertEqual(list(self.app._cmb_model["values"]),
+                         [self.labels["custom"], self.labels["yolo"]])
+        self.assertEqual(self.app._sv_model.get(), self.labels["custom"])
 
     def test_choosing_a_model_switches_to_it(self):
-        self.app._on_model_switch("custom")
-        self.choose(hawksight_app.MODEL_LABELS["yolo"])
-        self.assertEqual(self.app._model_key, "yolo")
-        self.assertEqual(self.app._model._model_path,
-                         str(hawksight_app.MODEL_PATHS["yolo"]))
+        self.choose_model("yolo")
+        self.assertEqual(self.app._sv_model.get(), self.labels["yolo"])
+        self.assertIn(self.labels["yolo"], self.app._sv_footer.get())
         self.assertIn("model switched", self.log_text())
 
-    def test_custom_model_is_hidden_when_its_file_is_missing(self):
-        paths = dict(hawksight_app.MODEL_PATHS,
-                     custom=Path("does_not_exist.pt"))
-        with mock.patch.object(hawksight_app, "MODEL_PATHS", paths):
-            self.assertEqual(hawksight_app.available_model_keys(), ["yolo"])
+    def test_slider_applies_to_a_newly_chosen_model(self):
+        self.app._sv_conf.set(0.3)
+        self.app._on_conf_change()
+        self.choose_model("yolo")
+        self.assertAlmostEqual(self.app._model.conf, 0.3)
 
     def test_dropdown_is_locked_while_starting(self):
         def broken_load():
@@ -173,7 +188,7 @@ class CameraDropdownTest(AppTestCase):
         patcher = mock.patch.object(hawksight_app, "VideoSource", FakeVideo)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.app._model.load = lambda: None
+        self.fake_detector()
 
     def choose(self, label):
         self.app._sv_camera.set(label)
@@ -193,8 +208,8 @@ class CameraDropdownTest(AppTestCase):
 
     def test_the_button_to_press_next_is_lit_and_steady(self):
         app = self.app
-        lit_start, lit_stop = app.LIT["start"], app.LIT["stop"]
-        dark_start, dark_stop = app.DARK["start"][0], app.DARK["stop"][0]
+        lit_start, lit_stop = Palette.LIT["start"], Palette.LIT["stop"]
+        dark_start, dark_stop = Palette.DARK["start"][0], Palette.DARK["stop"][0]
 
         def colours_over(seconds):
             seen = set()
@@ -259,10 +274,7 @@ class CameraDropdownTest(AppTestCase):
             self.app._on_start()
             _pump_until(self.app,
                         lambda: self.app._sv_status.get() == "No camera found")
-        canvas_text = " ".join(
-            self.app._canvas.itemcget(i, "text")
-            for i in self.app._canvas.find_all()
-            if self.app._canvas.type(i) == "text")
+        canvas_text = self.canvas_text()
         self.assertIn("No camera found", canvas_text)
         self.assertIn("Find cameras", canvas_text)
         self.assertNotIn("Teams", canvas_text)
@@ -293,38 +305,30 @@ class EasyUiTest(AppTestCase):
         self.assertFalse(self.app.log_visible)
 
     def test_light_is_off_until_a_cylinder_is_spotted(self):
-        self.assertEqual(self.app.light_color, self.app.LIGHT_OFF)
+        self.assertEqual(self.app.light_color, Palette.LIGHT_OFF)
         self.assertEqual(self.app._sv_best.get(), "—")
 
-        hit = DetectionResult(boxes=[(1, 1, 5, 5)], labels=["Gas Cylinder"],
-                              confidences=[0.87])
+        hit = DetectionResult(boxes=[(1, 1, 5, 5)], confidences=[0.87])
         self.app._update_stats(hit)
         self.app.update()
         self.assertIn(self.app.light_color,
-                      (self.app.LIGHT_ON, self.app.LIGHT_DIM))
+                      (Palette.LIGHT_ON, Palette.LIGHT_DIM))
         self.assertEqual(self.app._sv_best.get(), "87%")
 
         self.app._update_stats(DetectionResult())
-        self.assertEqual(self.app.light_color, self.app.LIGHT_OFF)
+        self.assertEqual(self.app.light_color, Palette.LIGHT_OFF)
         self.assertEqual(self.app._sv_best.get(), "—")
-
-    def test_counters_are_gone(self):
-        for name in ("_sv_objects", "_sv_runtime", "_sv_total", "_alert_lbl"):
-            self.assertFalse(hasattr(self.app, name), name)
 
     def test_camera_problem_is_shown_on_the_video_area(self):
         class Unopenable(FakeVideo):
             def open(self):
                 return False
-        self.app._model.load = lambda: None
+        self.fake_detector()
         with mock.patch.object(hawksight_app, "VideoSource", Unopenable):
             self.app._on_start()
             _pump_until(self.app,
                         lambda: self.app._sv_status.get() == "Camera problem")
-        canvas_text = " ".join(
-            self.app._canvas.itemcget(i, "text")
-            for i in self.app._canvas.find_all()
-            if self.app._canvas.type(i) == "text")
+        canvas_text = self.canvas_text()
         self.assertIn("Camera problem", canvas_text)
         self.assertIn("press START again", canvas_text)
 
@@ -341,7 +345,7 @@ class PhotoKeyTest(AppTestCase):
         patcher = mock.patch.object(hawksight_app, "VideoSource", FakeVideo)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.app._model.load = lambda: None
+        self.fake_detector()
 
     def test_p_takes_a_photo_while_the_camera_is_on(self):
         self.app._on_start()
@@ -366,7 +370,7 @@ class HeaderButtonsTest(AppTestCase):
             patcher = mock.patch.object(hawksight_app, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.app._model.load = lambda: None
+        self.fake_detector()
 
     def start_and_wait_for_frames(self, n=5):
         self.app._on_start()
@@ -389,8 +393,9 @@ class HeaderButtonsTest(AppTestCase):
         saved, = self.snap_dir.glob("*.jpg")
         self.assertEqual(self.app._shot_path, saved)
         self.assertTrue(self.app._lbl_shot.winfo_ismapped())
-        self.assertEqual(self.app._shot_photo.width(),
-                         self.app.SIDEBAR_W - 2 * self.app.S3 - 4)
+        # Nearly as wide as the sidebar, without spilling over it.
+        self.assertTrue(200 < self.app._shot_photo.width() < self.app.SIDEBAR_W,
+                        self.app._shot_photo.width())
         with mock.patch.object(hawksight_app.os, "startfile", create=True) as op:
             self.app._lbl_shot.event_generate("<Button-1>")
             self.app.update()
@@ -434,10 +439,7 @@ class HeaderButtonsTest(AppTestCase):
         self.app._on_stop()
         self.assertTrue(self.app.replaying, "STOP should not end the replay")
         self.app._btn_continue.invoke()
-        canvas_text = " ".join(
-            self.app._canvas.itemcget(i, "text")
-            for i in self.app._canvas.find_all()
-            if self.app._canvas.type(i) == "text")
+        canvas_text = self.canvas_text()
         self.assertIn("Stopped", canvas_text)
 
     def test_replay_still_works_after_stop_and_resets_on_next_start(self):

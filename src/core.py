@@ -16,16 +16,50 @@ import cv2
 import numpy as np
 
 
-# ─── Defaults shared by the desktop app and the CLI ─────────────────────────
+# ─── Models and defaults shared by the desktop app and the CLI ──────────────
 
-ROOT       = Path(__file__).resolve().parent.parent
-YOLO_PT    = ROOT / "yolov8n.pt"
-CUSTOM_PT  = ROOT / "hawksight_custom.pt"
-# Prefer the purpose-trained model when it is present.
-DEFAULT_MODEL = CUSTOM_PT if CUSTOM_PT.exists() else YOLO_PT
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """A weights file the user can pick. Stock weights are `downloadable`:
+    ultralytics fetches them on first use, so they are offered even when
+    the file isn't there yet."""
+    label:        str
+    path:         Path
+    downloadable: bool = False
+
+    @property
+    def available(self) -> bool:
+        return self.downloadable or self.path.exists()
+
+    @property
+    def needs_download(self) -> bool:
+        return self.downloadable and not self.path.exists()
+
+
+# In order of preference: the purpose-trained model first.
+MODELS = (
+    ModelChoice("HawkSight (best for cylinders)",
+                ROOT / "hawksight_custom.pt"),
+    ModelChoice("Basic YOLOv8n (spots bottles)",
+                ROOT / "yolov8n.pt", downloadable=True),
+)
+
+
+def available_models() -> list[ModelChoice]:
+    return [m for m in MODELS if m.available]
+
+
+DEFAULT_MODEL = available_models()[0]
+CONF_MIN, CONF_MAX = 0.05, 0.95
 DEFAULT_CONF  = 0.65
 MAX_CAMERAS   = 6      # camera indices 0..5 are checked when scanning
+LABEL         = "Gas Cylinder"
 
+
+# ─── Cameras ─────────────────────────────────────────────────────────────────
 
 def _camera_backend() -> int:
     # On Windows, OpenCV's default camera driver (Media Foundation) takes
@@ -70,10 +104,8 @@ def _quiet_opencv():
 
 @dataclass
 class DetectionResult:
-    boxes:       list  = field(default_factory=list)
-    labels:      list  = field(default_factory=list)
-    confidences: list  = field(default_factory=list)
-    frame_time:  float = field(default_factory=time.time)
+    boxes:       list = field(default_factory=list)   # (x1, y1, x2, y2)
+    confidences: list = field(default_factory=list)
 
     @property
     def count(self) -> int:
@@ -166,9 +198,6 @@ class VideoSource:
     def source(self) -> Union[int, str]:
         return self._source
 
-    def is_open(self) -> bool:
-        return self._cap is not None and self._cap.isOpened()
-
 
 # ─── DetectionModel ──────────────────────────────────────────────────────────
 
@@ -183,12 +212,12 @@ class DetectionModel:
     # cylinder only fills the frame when held against the lens.
     MAX_BOX_FRACTION = 0.9
 
-    def __init__(self, model_path: Union[str, Path] = "yolov8n.pt",
-                 conf: float = 0.4):
+    def __init__(self, model_path: Union[str, Path],
+                 conf: float = DEFAULT_CONF):
         self._model_path = str(model_path)
-        self.conf        = conf    # setter clamps to 0.05–0.95
+        self.conf        = conf
         self._model      = None
-        self._custom     = False   # True when a purpose-trained model is loaded
+        self._proxy      = False   # True for a stock COCO model
 
     @property
     def conf(self) -> float:
@@ -196,81 +225,52 @@ class DetectionModel:
 
     @conf.setter
     def conf(self, value: float):
-        self._conf = max(0.05, min(0.95, float(value)))
+        self._conf = max(CONF_MIN, min(CONF_MAX, float(value)))
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
 
-    @property
-    def is_custom(self) -> bool:
-        return self._custom
-
     def load(self):
         from ultralytics import YOLO
-        self._model  = YOLO(self._model_path)
-        names        = set(self._model.names.values())
-        self._custom = "bottle" not in names   # COCO model → proxy mode
-
-    def switch(self, model_path: Union[str, Path]):
-        """Point at a different weights file. Caller must call load() again
-        (is_loaded becomes False) before the next predict()."""
-        self._model_path = str(model_path)
-        self._model      = None
-        self._custom     = False
+        self._model = YOLO(self._model_path)
+        self._proxy = bool(self.PROXY_CLASSES & set(self._model.names.values()))
 
     def predict(self, frame: np.ndarray) -> DetectionResult:
-        if self._model is None:
-            return DetectionResult()
+        """Gas cylinders in `frame`. Call load() first."""
         results = self._model.predict(frame, conf=self._conf, verbose=False)[0]
         frame_area = frame.shape[0] * frame.shape[1]
-        boxes, labels, confs = [], [], []
+        boxes, confs = [], []
         for box in results.boxes:
-            cls_id = int(box.cls[0])
-            label  = self._model.names[cls_id]
-            if not self._custom and label not in self.PROXY_CLASSES:
+            label = self._model.names[int(box.cls[0])]
+            if self._proxy and label not in self.PROXY_CLASSES:
                 continue
             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
             if (x2 - x1) * (y2 - y1) > self.MAX_BOX_FRACTION * frame_area:
                 continue
-            conf = float(box.conf[0])
             boxes.append((x1, y1, x2, y2))
-            labels.append("Gas Cylinder")
-            confs.append(conf)
-        return DetectionResult(boxes=boxes, labels=labels, confidences=confs)
+            confs.append(float(box.conf[0]))
+        return DetectionResult(boxes=boxes, confidences=confs)
 
 
-# ─── FrameProcessor ──────────────────────────────────────────────────────────
+# ─── Drawing boxes ───────────────────────────────────────────────────────────
 
-class FrameProcessor:
-    BOX_COLOR = (0, 220, 0)     # BGR green, bright enough to stand out
-    TEXT_BG   = (0, 130, 0)     # darker green so the white label text reads
-    FONT      = cv2.FONT_HERSHEY_SIMPLEX
+BOX_COLOR = (0, 220, 0)     # BGR green, bright enough to stand out
+TEXT_BG   = (0, 130, 0)     # darker green so the white label text reads
 
-    def annotate(self, frame: np.ndarray, result: DetectionResult) -> np.ndarray:
-        out = frame.copy()
-        for (x1, y1, x2, y2), label, conf in zip(
-                result.boxes, result.labels, result.confidences):
-            cv2.rectangle(out, (x1, y1), (x2, y2), self.BOX_COLOR, 2)
-            tag = f"{label}  {conf:.0%}"
-            (tw, th), _ = cv2.getTextSize(tag, self.FONT, 0.55, 1)
-            cv2.rectangle(out, (x1, y1 - th - 8), (x1 + tw + 4, y1),
-                          self.TEXT_BG, -1)
-            cv2.putText(out, tag, (x1 + 2, y1 - 4), self.FONT, 0.55,
-                        (255, 255, 255), 1, cv2.LINE_AA)
-        return out
 
-    def resize_for_display(self, frame: np.ndarray,
-                           target_w: int, target_h: int) -> np.ndarray:
-        h, w    = frame.shape[:2]
-        scale   = min(target_w / w, target_h / h)
-        nw, nh  = int(w * scale), int(h * scale)
-        resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
-        canvas  = np.zeros((target_h, target_w, 3), dtype=np.uint8)
-        y_off   = (target_h - nh) // 2
-        x_off   = (target_w - nw) // 2
-        canvas[y_off:y_off + nh, x_off:x_off + nw] = resized
-        return canvas
+def annotate(frame: np.ndarray, result: DetectionResult) -> np.ndarray:
+    """A copy of `frame` with a labelled green box per detection."""
+    out = frame.copy()
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for (x1, y1, x2, y2), conf in zip(result.boxes, result.confidences):
+        cv2.rectangle(out, (x1, y1), (x2, y2), BOX_COLOR, 2)
+        tag = f"{LABEL}  {conf:.0%}"
+        (tw, th), _ = cv2.getTextSize(tag, font, 0.55, 1)
+        cv2.rectangle(out, (x1, y1 - th - 8), (x1 + tw + 4, y1), TEXT_BG, -1)
+        cv2.putText(out, tag, (x1 + 2, y1 - 4), font, 0.55,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+    return out
 
 
 # ─── ReplayBuffer ────────────────────────────────────────────────────────────
@@ -281,7 +281,7 @@ class ReplayBuffer:
     would take over 1 GB, compressed it is a few MB."""
     MAX_WIDTH = 960
 
-    def __init__(self, seconds: float = 15.0, quality: int = 80):
+    def __init__(self, seconds: float, quality: int = 80):
         self.seconds  = seconds
         self._quality = quality
         self._items: deque = deque()   # (timestamp, jpeg bytes)
@@ -322,37 +322,42 @@ class ReplayBuffer:
 # ─── SystemController ────────────────────────────────────────────────────────
 
 class SystemController:
+    """Runs detection on a background thread: read a frame, detect, draw the
+    boxes, and queue (annotated frame, result) for the UI to poll."""
     # A cylinder must be seen in this many consecutive frames before it is
     # reported.  Filters out one-frame false alarms (chair legs, bottles …).
     MIN_CONSECUTIVE = 5
+    QUEUE_SIZE = 2      # processed frames waiting for the UI
+    FPS_WINDOW = 30     # frames the FPS figure is averaged over
 
-    def __init__(self, video: VideoSource, model: DetectionModel,
-                 processor: FrameProcessor, stop_on_end: bool = False):
+    def __init__(self, stop_on_end: bool = False):
         # stop_on_end: stop when the source runs out of frames (end of a video
         # file, or a camera that stops sending). Otherwise keep waiting.
         self._stop_on_end = stop_on_end
-        self._streak     = 0
-        self._video      = video
-        self._model      = model
-        self._processor  = processor
+        self._video:     Optional[VideoSource] = None
         self._running    = False
         self._thread:    Optional[threading.Thread] = None
-        self._frame_q:   queue.Queue = queue.Queue(maxsize=2)
-        self._fps_times: deque       = deque(maxlen=30)
-        self._total:     int         = 0
-        self._start_ts:  float       = 0.0
+        # Replaced on every start(), so nothing from an earlier run (queued
+        # frames, FPS samples) carries over.
+        self._frame_q:   queue.Queue = queue.Queue(maxsize=self.QUEUE_SIZE)
+        self._fps_times: deque       = deque(maxlen=self.FPS_WINDOW)
 
-    def start(self) -> bool:
+    def start(self, video: VideoSource, model: DetectionModel) -> bool:
+        """Open `video` and start detecting with `model` (already loaded)."""
         if self._running:
             return False
-        if not self._video.open():
+        # stop() waits only so long; never let two runs share the model.
+        if self._thread and self._thread.is_alive():
+            self._thread.join()
+        if not video.open():
             return False
+        self._video     = video
+        self._frame_q   = frame_q = queue.Queue(maxsize=self.QUEUE_SIZE)
+        self._fps_times = fps_times = deque(maxlen=self.FPS_WINDOW)
         self._running   = True
-        self._total     = 0
-        self._streak    = 0
-        self._start_ts  = time.monotonic()
-        self._fps_times.clear()
-        self._thread    = threading.Thread(target=self._loop, daemon=True)
+        self._thread    = threading.Thread(
+            target=self._loop, args=(video, model, frame_q, fps_times),
+            daemon=True)
         self._thread.start()
         return True
 
@@ -360,42 +365,57 @@ class SystemController:
         self._running = False
         if self._thread:
             self._thread.join(timeout=3)
-        self._video.release()
+        if self._video:
+            self._video.release()
 
-    def _loop(self):
-        while self._running:
-            frame = self._video.read()
-            if frame is None:
-                if self._stop_on_end:
-                    self._running = False
-                    break
-                time.sleep(0.05)
-                continue
-            self._handle_frame(frame)
-
-    def _handle_frame(self, frame: np.ndarray):
-        self._fps_times.append(time.monotonic())
-        result       = self._model.predict(frame)
-        # Temporal filter: require MIN_CONSECUTIVE frames in a row.
-        self._streak = self._streak + 1 if result.count else 0
-        if self._streak < self.MIN_CONSECUTIVE:
-            result = DetectionResult()
-        # Count each sighting once, when it is first confirmed, not every frame.
-        if self._streak == self.MIN_CONSECUTIVE:
-            self._total += 1
-        annotated    = self._processor.annotate(frame, result)
-        if self._frame_q.full():
-            try:
-                self._frame_q.get_nowait()
-            except queue.Empty:
-                pass
-        self._frame_q.put((annotated, result))
+    def _loop(self, video: VideoSource, model: DetectionModel,
+              frame_q: queue.Queue, fps_times: deque):
+        streak = 0
+        try:
+            while self._running and self._frame_q is frame_q:
+                frame = video.read()
+                if frame is None:
+                    if self._stop_on_end:
+                        break
+                    time.sleep(0.05)
+                    continue
+                fps_times.append(time.monotonic())
+                result = model.predict(frame)
+                streak = streak + 1 if result.count else 0
+                if streak < self.MIN_CONSECUTIVE:
+                    result = DetectionResult()
+                # Drop the oldest frame when the UI falls behind; the UI may
+                # take it between full() and get_nowait().
+                if frame_q.full():
+                    try:
+                        frame_q.get_nowait()
+                    except queue.Empty:
+                        pass
+                frame_q.put((annotate(frame, result), result))
+        finally:
+            # However the loop ends (stream over, or an error), this run is
+            # over, unless start() has already begun a newer one.
+            if self._frame_q is frame_q:
+                self._running = False
 
     def poll_frame(self):
+        """The next (annotated frame, result), or None if none is ready."""
         try:
             return self._frame_q.get_nowait()
         except queue.Empty:
             return None
+
+    @property
+    def finished(self) -> bool:
+        """Stopped, and every processed frame has been polled."""
+        # Running is read first: the loop queues its last frame before it
+        # clears _running, so an empty queue after that means no more frames.
+        return not self._running and self._frame_q.empty()
+
+    @property
+    def source(self) -> Optional[Union[int, str]]:
+        """The source being watched, or None when stopped."""
+        return self._video.source if self._running else None
 
     @property
     def fps(self) -> float:
@@ -404,14 +424,6 @@ class SystemController:
             return 0.0
         elapsed = t[-1] - t[0]
         return (len(t) - 1) / elapsed if elapsed > 0 else 0.0
-
-    @property
-    def runtime(self) -> float:
-        return time.monotonic() - self._start_ts if self._running else 0.0
-
-    @property
-    def total_detections(self) -> int:
-        return self._total
 
     @property
     def is_running(self) -> bool:

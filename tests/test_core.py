@@ -8,13 +8,10 @@ import numpy as np
 
 from src import core
 from src.core import (
-    DetectionModel, DetectionResult, FrameProcessor, ReplayBuffer,
-    SystemController, VideoSource,
+    DetectionModel, DetectionResult, ModelChoice, ReplayBuffer,
+    SystemController, VideoSource, annotate,
 )
-
-FRAME = np.zeros((20, 20, 3), dtype=np.uint8)
-HIT   = DetectionResult(boxes=[(1, 1, 5, 5)], labels=["Gas Cylinder"],
-                        confidences=[0.9])
+from tests.fakes import HIT, FrameSource
 
 
 class FakeModel:
@@ -26,35 +23,66 @@ class FakeModel:
         return next(self._results)
 
 
-class TotalCountTest(unittest.TestCase):
-    def run_frames(self, results):
-        ctrl = SystemController(None, FakeModel(results), FrameProcessor())
-        for _ in results:
-            ctrl._handle_frame(FRAME)
-        return ctrl
+class ConsecutiveFrameFilterTest(unittest.TestCase):
+    def reported_counts(self, results):
+        ctrl = SystemController(stop_on_end=True)
+        self.assertTrue(ctrl.start(FrameSource(len(results)), FakeModel(results)))
+        counts = []
+        while not ctrl.finished:
+            data = ctrl.poll_frame()
+            if data is not None:
+                counts.append(data[1].count)
+        ctrl.stop()
+        self.assertTrue(counts, "no frames came out")
+        return counts
 
-    def test_one_long_sighting_counts_as_one_alert(self):
+    def test_short_flicker_is_not_reported(self):
         n = SystemController.MIN_CONSECUTIVE
-        ctrl = self.run_frames([HIT] * (n + 100))
-        self.assertEqual(ctrl.total_detections, 1)
+        counts = self.reported_counts([HIT] * (n - 1) + [DetectionResult()] * 3)
+        self.assertEqual(set(counts), {0})
 
-    def test_short_flicker_is_not_counted(self):
+    def test_steady_sighting_is_reported(self):
         n = SystemController.MIN_CONSECUTIVE
-        ctrl = self.run_frames([HIT] * (n - 1))
-        self.assertEqual(ctrl.total_detections, 0)
+        counts = self.reported_counts([HIT] * (n + 20))
+        self.assertIn(1, counts)
 
-    def test_two_separate_sightings_count_as_two(self):
-        n = SystemController.MIN_CONSECUTIVE
-        ctrl = self.run_frames([HIT] * n + [DetectionResult()] + [HIT] * n)
-        self.assertEqual(ctrl.total_detections, 2)
+
+class DetectorCrashTest(unittest.TestCase):
+    def test_a_crashing_detector_ends_the_run_instead_of_freezing(self):
+        ctrl = SystemController()
+        broken = mock.Mock(predict=mock.Mock(side_effect=RuntimeError("CUDA")))
+        with mock.patch("threading.excepthook"):   # keep the test output quiet
+            ctrl.start(FrameSource(1000), broken)
+            deadline = time.monotonic() + 2
+            while not ctrl.finished and time.monotonic() < deadline:
+                time.sleep(0.01)
+        ctrl.stop()
+        self.assertTrue(ctrl.finished)
+
+
+class RestartTest(unittest.TestCase):
+    def test_frames_from_the_last_run_are_not_shown_after_a_restart(self):
+        ctrl = SystemController()
+        old = np.full((20, 20, 3), 1, np.uint8)
+        new = np.full((20, 20, 3), 2, np.uint8)
+        always_hit = mock.Mock(predict=mock.Mock(return_value=HIT))
+        ctrl.start(FrameSource(1000, old), always_hit)
+        time.sleep(0.1)                   # frames queue up, nobody polls
+        ctrl.stop()
+        ctrl.start(FrameSource(1000, new), always_hit)
+        self.addCleanup(ctrl.stop)
+        while (data := ctrl.poll_frame()) is None:
+            time.sleep(0.005)
+        frame, result = data
+        self.assertEqual(int(frame[10, 10, 0]), 2, "a frame from the old run")
+        self.assertEqual(result.count, 0, "the old run's streak carried over")
 
 
 class AnnotateTest(unittest.TestCase):
     def test_box_and_label_are_green(self):
         frame  = np.zeros((100, 100, 3), dtype=np.uint8)
-        result = DetectionResult(boxes=[(20, 40, 80, 90)],
-                                 labels=["Gas Cylinder"], confidences=[0.9])
-        out = FrameProcessor().annotate(frame, result)
+        result = DetectionResult(boxes=[(20, 40, 80, 90)], confidences=[0.9])
+        out = annotate(frame, result)
         b, g, r = (int(c) for c in out[90, 50])        # bottom edge of box
         self.assertTrue(g > 150 and b == 0 and r == 0, (b, g, r))
         b, g, r = (int(c) for c in out[38, 21])        # label background
@@ -72,8 +100,19 @@ class ReplayBufferTest(unittest.TestCase):
         self.assertEqual(times[0], 0.0)
         self.assertEqual(times[-1], 15.0)
 
+    def test_shorter_length_trims_at_once_and_longer_keeps_more(self):
+        buf = ReplayBuffer(seconds=15)
+        for t in range(16):                      # t = 0 .. 15
+            buf.add(np.zeros((10, 10, 3), np.uint8), t=float(t))
+        buf.seconds = 5
+        self.assertEqual(len(buf), 6)            # t = 10 .. 15, no new frame needed
+        buf.seconds = 30
+        for t in range(16, 41):
+            buf.add(np.zeros((10, 10, 3), np.uint8), t=float(t))
+        self.assertEqual(buf.duration, 30.0)     # t = 10 .. 40
+
     def test_frames_come_back_in_order_and_close_to_the_original(self):
-        buf = ReplayBuffer()
+        buf = ReplayBuffer(seconds=15)
         for t, value in enumerate((40, 120, 200)):
             buf.add(np.full((20, 20, 3), value, np.uint8), t=t * 0.1)
         values = [int(f.mean()) for _, f in buf.frames()]
@@ -81,13 +120,13 @@ class ReplayBufferTest(unittest.TestCase):
             self.assertAlmostEqual(got, want, delta=3)   # JPEG is lossy
 
     def test_large_frames_are_shrunk(self):
-        buf = ReplayBuffer()
+        buf = ReplayBuffer(seconds=15)
         buf.add(np.zeros((720, 1280, 3), np.uint8), t=0.0)
         (_, frame), = buf.frames()
         self.assertEqual(frame.shape, (540, 960, 3))
 
     def test_clear_and_empty(self):
-        buf = ReplayBuffer()
+        buf = ReplayBuffer(seconds=15)
         self.assertEqual(buf.frames(), [])
         self.assertEqual(buf.duration, 0.0)
         buf.add(np.zeros((10, 10, 3), np.uint8))
@@ -103,14 +142,23 @@ class FakeBox:
         self.cls  = [cls]
 
 
+def fake_yolo(names, *xyxys):
+    """A stand-in for ultralytics.YOLO whose predict() returns these boxes."""
+    result = mock.Mock(boxes=[FakeBox(b, 0.75) for b in xyxys])
+    return mock.Mock(return_value=mock.Mock(
+        names=names, predict=mock.Mock(return_value=[result])))
+
+
+def predict_with(names, *xyxys):
+    model = DetectionModel("fake.pt")
+    with mock.patch("ultralytics.YOLO", fake_yolo(names, *xyxys)):
+        model.load()
+    return model.predict(np.zeros((720, 1280, 3), np.uint8))
+
+
 class WholeFrameFalseAlarmTest(unittest.TestCase):
     def predict(self, *xyxys):
-        model = DetectionModel()
-        result = mock.Mock(boxes=[FakeBox(b, 0.75) for b in xyxys])
-        model._model  = mock.Mock(names={0: "gas_cylinder"},
-                                  predict=mock.Mock(return_value=[result]))
-        model._custom = True
-        return model.predict(np.zeros((720, 1280, 3), np.uint8))
+        return predict_with({0: "gas_cylinder"}, *xyxys)
 
     def test_box_covering_the_whole_frame_is_ignored(self):
         self.assertEqual(self.predict((0, 0, 1280, 720)).count, 0)
@@ -125,11 +173,37 @@ class WholeFrameFalseAlarmTest(unittest.TestCase):
         self.assertEqual(result.boxes, [(400, 150, 800, 650)])
 
 
+class StockModelProxyTest(unittest.TestCase):
+    def test_stock_model_keeps_only_bottles(self):
+        box = (400, 150, 800, 650)
+        result = mock.Mock(boxes=[FakeBox(box, 0.8, cls=0),    # person
+                                  FakeBox(box, 0.8, cls=1)])   # bottle
+        yolo = mock.Mock(return_value=mock.Mock(
+            names={0: "person", 1: "bottle"},
+            predict=mock.Mock(return_value=[result])))
+        model = DetectionModel("yolov8n.pt")
+        with mock.patch("ultralytics.YOLO", yolo):
+            model.load()
+        self.assertEqual(model.predict(np.zeros((720, 1280, 3), np.uint8)).count, 1)
+
+
+class ModelChoiceTest(unittest.TestCase):
+    def test_missing_custom_model_is_not_offered(self):
+        choice = ModelChoice("x", core.ROOT / "does_not_exist.pt")
+        self.assertFalse(choice.available)
+
+    def test_missing_stock_model_is_offered_and_needs_download(self):
+        choice = ModelChoice("x", core.ROOT / "does_not_exist.pt",
+                             downloadable=True)
+        self.assertTrue(choice.available)
+        self.assertTrue(choice.needs_download)
+
+
 class ConfidenceLimitTest(unittest.TestCase):
     def test_constructor_clamps_confidence(self):
-        self.assertEqual(DetectionModel(conf=2).conf, 0.95)
-        self.assertEqual(DetectionModel(conf=-1).conf, 0.05)
-        self.assertEqual(DetectionModel(conf=0.5).conf, 0.5)
+        self.assertEqual(DetectionModel("m.pt", conf=2).conf, 0.95)
+        self.assertEqual(DetectionModel("m.pt", conf=-1).conf, 0.05)
+        self.assertEqual(DetectionModel("m.pt", conf=0.5).conf, 0.5)
 
 
 class FakeCapture:
@@ -217,7 +291,7 @@ class VideoSourceTest(unittest.TestCase):
              mock.patch.object(core.sys, "platform", "win32"):
             video = VideoSource(0)
             self.assertFalse(video.open())
-            self.assertFalse(video.is_open())
+            self.assertIsNone(video.read())
 
     def test_video_file_uses_default_backend(self):
         with mock.patch.object(core.sys, "platform", "win32"):

@@ -19,10 +19,9 @@ from pathlib import Path
 
 import cv2
 
-sys.path.insert(0, str(Path(__file__).parent))
 from src.core import (
-    DEFAULT_CONF, DEFAULT_MODEL,
-    DetectionModel, FrameProcessor, SystemController, VideoSource,
+    CONF_MAX, CONF_MIN, DEFAULT_CONF, DEFAULT_MODEL,
+    DetectionModel, SystemController, VideoSource,
 )
 
 
@@ -45,8 +44,7 @@ def run(source: int | str, model_path: str, conf: float) -> None:
     model = DetectionModel(model_path, conf=conf)
     # Same pipeline as the desktop app, including the consecutive-frame
     # filter; stop_on_end ends the run when a video file finishes.
-    controller = SystemController(VideoSource(source), model,
-                                  FrameProcessor(), stop_on_end=True)
+    controller = SystemController(stop_on_end=True)
 
     if not Path(model_path).exists():
         print(f"{Path(model_path).name} not found, downloading it once…")
@@ -54,7 +52,7 @@ def run(source: int | str, model_path: str, conf: float) -> None:
     model.load()
     print("Model loaded. Opening camera/source…")
 
-    if not controller.start():
+    if not controller.start(VideoSource(source), model):
         sys.exit(f"ERROR: Cannot open video source: {source!r}")
 
     WINDOW = "HawkSight — Gas Cylinder Detection  (Q = quit)"
@@ -62,16 +60,13 @@ def run(source: int | str, model_path: str, conf: float) -> None:
 
     try:
         while True:
-            # Check before polling: once the stream has ended and the queue is
-            # empty, no more frames can arrive. Frames still queued when the
-            # stream ends are shown first instead of being dropped.
-            running = controller.is_running
+            # Frames still queued when the stream ends are shown first.
             data = controller.poll_frame()
             if data is not None:
                 annotated, result = data
                 _draw_status(annotated, result.count, controller.fps)
                 cv2.imshow(WINDOW, annotated)
-            elif not running:
+            elif controller.finished:
                 print("Stream ended.")
                 break
             if cv2.waitKey(1) & 0xFF == ord("q"):
@@ -84,32 +79,34 @@ def run(source: int | str, model_path: str, conf: float) -> None:
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
+def _source(text: str) -> int | str:
+    """A number is a camera index; anything else is a video file path."""
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="HawkSight CLI — gas cylinder detection"
     )
     parser.add_argument(
-        "--source", default="0",
+        "--source", type=_source, default=0,
         help="Camera index (0, 1, …) or path to a video file (default: 0)",
     )
     parser.add_argument(
-        "--model", default=str(DEFAULT_MODEL),
-        help=f"Path to YOLO model weights (default: {DEFAULT_MODEL.name}). "
+        "--model", default=str(DEFAULT_MODEL.path),
+        help=f"Path to YOLO model weights (default: {DEFAULT_MODEL.path.name}). "
              "Only load weight files you trust: loading a .pt file can run code.",
     )
     parser.add_argument(
         "--conf", type=float, default=DEFAULT_CONF,
-        help=f"Confidence threshold 0.05–0.95 (default: {DEFAULT_CONF})",
+        help=f"Confidence threshold {CONF_MIN}–{CONF_MAX} (default: {DEFAULT_CONF})",
     )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args()
-
-    try:
-        source: int | str = int(args.source)
-    except ValueError:
-        source = args.source
-
-    run(source=source, model_path=args.model, conf=args.conf)
+    run(source=args.source, model_path=args.model, conf=args.conf)

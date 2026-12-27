@@ -116,6 +116,111 @@ class DetectionResult:
         return max(self.confidences, default=0.0)
 
 
+# ─── Object Tracker (anti-flicker) ──────────────────────────────────────────
+
+def _iou(a: tuple, b: tuple) -> float:
+    """Intersection-over-Union of two (x1, y1, x2, y2) boxes."""
+    ix1 = max(a[0], b[0]); iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2]); iy2 = min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter == 0:
+        return 0.0
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    return inter / (area_a + area_b - inter)
+
+
+@dataclass
+class _TrackedObject:
+    box: tuple          # smoothed (x1, y1, x2, y2)
+    conf: float
+    hits: int = 1       # detections in the sliding window
+    misses: int = 0     # consecutive frames without a match
+    confirmed: bool = False
+
+
+class ObjectTracker:
+    """Matches detections across frames with IoU, smooths box coordinates
+    with an exponential moving average, and uses a sliding-window
+    confirmation instead of a strict consecutive-frame streak.
+
+    This eliminates the flicker caused by one missed detection resetting
+    the entire streak counter to zero.
+    """
+    IOU_THRESHOLD  = 0.20   # min overlap to match a detection to a track
+    CONFIRM_WINDOW = 5      # how many recent frames to look at
+    CONFIRM_HITS   = 3      # detections needed in that window to confirm
+    GRACE_FRAMES   = 8      # keep showing a confirmed object this long
+    SMOOTH_ALPHA   = 0.45   # EMA weight for new box coordinates
+
+    def __init__(self):
+        self._tracks: list[_TrackedObject] = []
+
+    def reset(self):
+        self._tracks.clear()
+
+    def update(self, result: DetectionResult) -> DetectionResult:
+        """Accept raw per-frame detections, return stabilised output."""
+        new_boxes = list(zip(result.boxes, result.confidences))
+        matched_tracks: set[int] = set()
+        matched_dets:   set[int] = set()
+
+        # --- match detections to existing tracks (greedy, best IoU first) ---
+        pairs = []
+        for ti, trk in enumerate(self._tracks):
+            for di, (box, _) in enumerate(new_boxes):
+                score = _iou(trk.box, box)
+                if score >= self.IOU_THRESHOLD:
+                    pairs.append((score, ti, di))
+        pairs.sort(reverse=True)
+
+        for _, ti, di in pairs:
+            if ti in matched_tracks or di in matched_dets:
+                continue
+            matched_tracks.add(ti)
+            matched_dets.add(di)
+            trk = self._tracks[ti]
+            box, conf = new_boxes[di]
+            # smooth the box coordinates
+            a = self.SMOOTH_ALPHA
+            trk.box = tuple(
+                int(a * n + (1 - a) * o)
+                for n, o in zip(box, trk.box)
+            )
+            trk.conf = conf
+            trk.hits = min(trk.hits + 1, self.CONFIRM_WINDOW)
+            trk.misses = 0
+            if trk.hits >= self.CONFIRM_HITS:
+                trk.confirmed = True
+
+        # --- age unmatched tracks ---
+        for ti, trk in enumerate(self._tracks):
+            if ti not in matched_tracks:
+                trk.misses += 1
+                trk.hits = max(trk.hits - 1, 0)
+
+        # --- start new tracks for unmatched detections ---
+        for di, (box, conf) in enumerate(new_boxes):
+            if di not in matched_dets:
+                self._tracks.append(_TrackedObject(box=box, conf=conf))
+
+        # --- prune dead tracks ---
+        self._tracks = [
+            t for t in self._tracks
+            if t.misses <= self.GRACE_FRAMES or not t.confirmed
+            if t.misses <= 2 or t.confirmed   # kill unconfirmed fast
+        ]
+
+        # --- build output from confirmed, visible tracks ---
+        out_boxes, out_confs = [], []
+        for trk in self._tracks:
+            if trk.confirmed and trk.misses <= self.GRACE_FRAMES:
+                out_boxes.append(trk.box)
+                out_confs.append(trk.conf)
+
+        return DetectionResult(boxes=out_boxes, confidences=out_confs)
+
+
 # ─── VideoSource ─────────────────────────────────────────────────────────────
 
 class VideoSource:
@@ -350,6 +455,7 @@ class SystemController:
         self._video:     Optional[VideoSource] = None
         self._running    = False
         self._thread:    Optional[threading.Thread] = None
+        self._tracker    = ObjectTracker()
         # Replaced on every start(), so nothing from an earlier run (queued
         # frames, FPS samples) carries over.
         self._frame_q:   queue.Queue = queue.Queue(maxsize=self.QUEUE_SIZE)
@@ -365,6 +471,7 @@ class SystemController:
         if not video.open():
             return False
         self._video     = video
+        self._tracker.reset()
         self._frame_q   = frame_q = queue.Queue(maxsize=self.QUEUE_SIZE)
         self._fps_times = fps_times = deque(maxlen=self.FPS_WINDOW)
         self._running   = True
@@ -383,7 +490,7 @@ class SystemController:
 
     def _loop(self, video: VideoSource, model: DetectionModel,
               frame_q: queue.Queue, fps_times: deque):
-        streak = 0
+        tracker = self._tracker
         try:
             while self._running and self._frame_q is frame_q:
                 frame = video.read()
@@ -394,9 +501,7 @@ class SystemController:
                     continue
                 fps_times.append(time.monotonic())
                 result = model.predict(frame)
-                streak = streak + 1 if result.count else 0
-                if streak < self.MIN_CONSECUTIVE:
-                    result = DetectionResult()
+                result = tracker.update(result)
                 # Drop the oldest frame when the UI falls behind; the UI may
                 # take it between full() and get_nowait().
                 if frame_q.full():

@@ -151,7 +151,7 @@ class ObjectTracker:
     CONFIRM_WINDOW = 5      # how many recent frames to look at
     CONFIRM_HITS   = 3      # detections needed in that window to confirm
     GRACE_FRAMES   = 8      # keep showing a confirmed object this long
-    SMOOTH_ALPHA   = 0.45   # EMA weight for new box coordinates
+    SMOOTH_ALPHA   = 0.85   # EMA weight for new box coordinates
 
     def __init__(self):
         self._tracks: list[_TrackedObject] = []
@@ -343,7 +343,7 @@ class DetectionModel:
 
     def predict(self, frame: np.ndarray) -> DetectionResult:
         """Gas cylinders in `frame`. Call load() first."""
-        results = self._model.predict(frame, conf=self._conf, verbose=False)[0]
+        results = self._model.predict(frame, conf=self._conf, imgsz=480, verbose=False)[0]
         frame_area = frame.shape[0] * frame.shape[1]
         boxes, confs = [], []
         for box in results.boxes:

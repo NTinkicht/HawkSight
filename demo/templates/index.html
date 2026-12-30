@@ -3,29 +3,36 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>HawkSight — Live Demo</title>
+  <title>HawkSight — Live</title>
   <link rel="stylesheet" href="/static/style.css">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
 </head>
 <body>
   <!-- Header -->
   <div class="header">
-    <h1><span>Hawk</span>Sight — Live Demo</h1>
+    <h1><span>Hawk</span>Sight</h1>
     <div class="status-badge">
       <div class="status-dot"></div>
-      Sanad Online
+      <span id="modeLabel">Sanad Online</span>
     </div>
   </div>
 
   <!-- Main layout -->
   <div class="main">
-    <!-- Video feed (left, full height) -->
+    <!-- Video feed (left, full height) — real MJPEG stream -->
     <div class="panel video-feed">
-      <div class="panel-title"><div class="dot"></div> Drone Feed — Simulated</div>
+      <div class="panel-title">
+        <div class="dot"></div>
+        <span id="feedLabel">Camera Feed</span>
+        <span class="live-count" id="liveCount"></span>
+      </div>
       <div class="video-canvas-wrap">
-        <canvas id="videoCanvas"></canvas>
+        <img id="videoStream" src="/video_feed" alt="Camera Feed">
         <div class="video-overlay">
-          <span class="rec">&#9679; REC</span> &nbsp; DRONE-01 &nbsp; 1080p &nbsp; <span id="feedFps">30</span> fps
+          <span class="rec">&#9679; LIVE</span> &nbsp; CAM-01
+        </div>
+        <div class="detection-count" id="detectionBadge" style="display:none;">
+          <span id="detectionNum">0</span> cylinders in view
         </div>
       </div>
     </div>
@@ -40,7 +47,7 @@
       </div>
       <div class="chat-messages" id="chatMessages">
         <div class="chat-msg sanad">
-          Welcome. I'm Sanad, your HawkSight AI companion. Ask me to scan for gas cylinders or check system status.
+          Welcome. I'm Sanad, your HawkSight AI companion. Camera is live — ask me to scan for gas cylinders or check system status.
           <span class="time">Ready</span>
         </div>
       </div>
@@ -67,8 +74,14 @@
           <div class="number" id="statUptime">0:00</div>
           <div class="label">Uptime</div>
         </div>
+        <div class="stat-box" id="liveBox">
+          <div class="number" id="statLive">0</div>
+          <div class="label">In View</div>
+        </div>
       </div>
-      <div class="panel-title" style="margin-top:4px;"><div class="dot" style="background:var(--accent);"></div> Alert Feed</div>
+      <div class="panel-title" style="margin-top:4px;">
+        <div class="dot" style="background:var(--accent);"></div> Alert Feed
+      </div>
       <div class="alert-feed" id="alertFeed">
         <div class="alert-item" style="color:var(--muted); border-left-color:var(--muted);">
           No alerts yet — scan for cylinders to begin
@@ -99,7 +112,6 @@
       const text = chatInput.value.trim();
       if (!text) return;
 
-      // Show user message
       appendMsg('user', text);
       chatInput.value = '';
       chatSend.disabled = true;
@@ -142,6 +154,19 @@
         document.getElementById('statUptime').textContent =
           `${mins}:${String(secs).padStart(2, '0')}`;
 
+        // Live detection count
+        document.getElementById('statLive').textContent = data.live_detections;
+        const liveBox = document.getElementById('liveBox');
+        if (data.live_detections > 0) {
+          liveBox.classList.add('alert');
+        } else {
+          liveBox.classList.remove('alert');
+        }
+
+        // Mode label
+        document.getElementById('modeLabel').textContent =
+          data.mode === 'live' ? 'LIVE — Sanad Online' : 'DEMO — Sanad Online';
+
         // Alert feed
         const feed = document.getElementById('alertFeed');
         if (data.alerts.length > 0) {
@@ -155,130 +180,25 @@
       } catch (e) {}
     }
 
-    setInterval(updateDashboard, 3000);
+    setInterval(updateDashboard, 2000);
 
-    // ── Simulated Video Feed ─────────────────
-    const canvas = document.getElementById('videoCanvas');
-    const ctx = canvas.getContext('2d');
-    let detections = [];
-
-    function resizeCanvas() {
-      const wrap = canvas.parentElement;
-      canvas.width = wrap.clientWidth;
-      canvas.height = wrap.clientHeight;
-    }
-    window.addEventListener('resize', resizeCanvas);
-    resizeCanvas();
-
-    // Simulated drone aerial view
-    function drawFrame() {
-      const w = canvas.width;
-      const h = canvas.height;
-
-      // Dark aerial background with noise
-      ctx.fillStyle = '#1a2332';
-      ctx.fillRect(0, 0, w, h);
-
-      // Grid lines (simulated building/terrain)
-      ctx.strokeStyle = 'rgba(45, 70, 95, 0.4)';
-      ctx.lineWidth = 1;
-      for (let x = 0; x < w; x += 80) {
-        ctx.beginPath();
-        ctx.moveTo(x + Math.random() * 4, 0);
-        ctx.lineTo(x + Math.random() * 4, h);
-        ctx.stroke();
-      }
-      for (let y = 0; y < h; y += 60) {
-        ctx.beginPath();
-        ctx.moveTo(0, y + Math.random() * 4);
-        ctx.lineTo(w, y + Math.random() * 4);
-        ctx.stroke();
-      }
-
-      // Some rectangular "building" shapes
-      ctx.fillStyle = 'rgba(30, 50, 70, 0.6)';
-      ctx.fillRect(w * 0.15, h * 0.2, w * 0.25, h * 0.3);
-      ctx.fillRect(w * 0.55, h * 0.4, w * 0.2, h * 0.35);
-      ctx.fillRect(w * 0.1, h * 0.65, w * 0.15, h * 0.2);
-
-      // Subtle smoke effect
-      for (let i = 0; i < 5; i++) {
-        const sx = w * 0.3 + Math.random() * w * 0.4;
-        const sy = h * 0.3 + Math.random() * h * 0.4;
-        const r = 20 + Math.random() * 60;
-        const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
-        grad.addColorStop(0, 'rgba(100, 100, 100, 0.08)');
-        grad.addColorStop(1, 'rgba(100, 100, 100, 0)');
-        ctx.fillStyle = grad;
-        ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-      }
-
-      // Draw detection bounding boxes
-      detections.forEach(d => {
-        // Scale to canvas size
-        const sx = (d.x / 640) * w;
-        const sy = (d.y / 400) * h;
-        const sw = (d.w / 640) * w;
-        const sh = (d.h / 400) * h;
-
-        // Box
-        ctx.strokeStyle = d.confidence > 0.85 ? '#E74C3C' : '#FF6B35';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(sx, sy, sw, sh);
-
-        // Corner marks
-        const cl = 10;
-        ctx.lineWidth = 3;
-        // Top-left
-        ctx.beginPath();
-        ctx.moveTo(sx, sy + cl); ctx.lineTo(sx, sy); ctx.lineTo(sx + cl, sy);
-        ctx.stroke();
-        // Top-right
-        ctx.beginPath();
-        ctx.moveTo(sx + sw - cl, sy); ctx.lineTo(sx + sw, sy); ctx.lineTo(sx + sw, sy + cl);
-        ctx.stroke();
-        // Bottom-left
-        ctx.beginPath();
-        ctx.moveTo(sx, sy + sh - cl); ctx.lineTo(sx, sy + sh); ctx.lineTo(sx + cl, sy + sh);
-        ctx.stroke();
-        // Bottom-right
-        ctx.beginPath();
-        ctx.moveTo(sx + sw - cl, sy + sh); ctx.lineTo(sx + sw, sy + sh); ctx.lineTo(sx + sw, sy + sh - cl);
-        ctx.stroke();
-
-        // Label
-        const label = `Gas Cylinder ${(d.confidence * 100).toFixed(0)}%`;
-        ctx.font = '12px "JetBrains Mono", monospace';
-        const tw = ctx.measureText(label).width;
-        ctx.fillStyle = d.confidence > 0.85 ? '#E74C3C' : '#FF6B35';
-        ctx.fillRect(sx, sy - 20, tw + 12, 18);
-        ctx.fillStyle = '#fff';
-        ctx.fillText(label, sx + 6, sy - 6);
-      });
-
-      // Crosshair center
-      ctx.strokeStyle = 'rgba(29, 185, 160, 0.3)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h);
-      ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
-      ctx.stroke();
-
-      requestAnimationFrame(drawFrame);
-    }
-
-    drawFrame();
-
-    // Poll for new detections
-    async function pollDetections() {
+    // ── Live detection badge on video ────────
+    async function updateDetectionBadge() {
       try {
-        const res = await fetch('/api/simulate-frame');
+        const res = await fetch('/api/detections');
         const data = await res.json();
-        detections = data.detections;
+        const badge = document.getElementById('detectionBadge');
+        const num = document.getElementById('detectionNum');
+        if (data.count > 0) {
+          num.textContent = data.count;
+          badge.style.display = 'flex';
+        } else {
+          badge.style.display = 'none';
+        }
       } catch (e) {}
     }
 
-    setInterval(pollDetections, 2000);
+    setInterval(updateDetectionBadge, 1000);
   </script>
 </body>
 </html>

@@ -30,6 +30,8 @@ def main():
                         help="Language: en (English) or ar (Arabic)")
     parser.add_argument("--model", default=None,
                         help="Path to YOLO model weights")
+    parser.add_argument("--demo", action="store_true",
+                        help="Run with simulated detections (no YOLO needed)")
     args = parser.parse_args()
 
     language = "ar-AE" if args.lang == "ar" else "en-US"
@@ -43,6 +45,7 @@ def main():
         model_path=args.model,
         voice=args.voice,
         language=language,
+        demo=args.demo,
     )
     agent.setup()
 

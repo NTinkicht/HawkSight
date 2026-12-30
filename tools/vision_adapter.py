@@ -43,15 +43,17 @@ class VisionAdapter:
 
     def __init__(self, model_path: Optional[Union[str, Path]] = None,
                  conf: float = 0.65, demo: bool = False):
-        self._demo = demo or (_CORE is None)
-        if not self._demo and _CORE:
+        self._demo = demo
+        self._model = None
+        self._loaded = False
+
+        if not self._demo and _CORE is not None:
             self._model_path = str(model_path or _CORE["DEFAULT_MODEL"].path)
             self._conf = conf
-            self._model = None
             self._tracker = _CORE["ObjectTracker"]()
         else:
+            # No YOLO available or demo requested — use simulated mode
             self._demo = True
-        self._loaded = False
 
     def load(self) -> None:
         """Load the YOLO model (or activate demo mode)."""

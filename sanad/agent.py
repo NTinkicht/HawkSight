@@ -38,18 +38,20 @@ class SanadAgent:
     DEMO_VIDEO = "data/demo_video.mp4"
 
     def __init__(self, model_path: Optional[str] = None,
-                 voice: bool = True, language: str = "en-US"):
+                 voice: bool = True, language: str = "en-US",
+                 demo: bool = False):
         self._registry = ToolRegistry()
         self._audit = AuditLogger()
         self._voice = voice
         self._language = language
+        self._demo = demo
 
         # Speech I/O (optional — falls back to text)
         self._ear = SpeechRecognizer(language=language)
         self._mouth = ResponseSpeaker()
 
         # Vision adapter
-        self._vision = VisionAdapter(model_path=model_path)
+        self._vision = VisionAdapter(model_path=model_path, demo=demo)
 
     def setup(self) -> None:
         """Initialize all components. Call once before running."""

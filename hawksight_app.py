@@ -22,6 +22,7 @@ from src.core import (
     DetectionModel, DetectionResult, ModelChoice, ReplayBuffer,
     SystemController, VideoSource, available_models, list_cameras,
 )
+from sanad.app_agent import SanadAppAgent
 
 # ─── Paths and settings ──────────────────────────────────────────────────────
 
@@ -714,6 +715,7 @@ class HawkSightApp(tk.Tk):
 
         self._build_shot_preview(sb)
         self._build_indicator(sb)
+        self._build_sanad_chat(sb)
         self._build_log(sb)
 
     # ── Detection light ───────────────────────────────────────────────────────
@@ -744,6 +746,157 @@ class HawkSightApp(tk.Tk):
     @property
     def light_color(self) -> str:
         return self._light.itemcget(self._light_dot, "fill")
+
+    # ── Sanad chat panel ──────────────────────────────────────────────────────
+
+    def _build_sanad_chat(self, parent):
+        P = Palette
+        S1, S2, S3 = self.S1, self.S2, self.S3
+
+        # Container
+        chat_frame = tk.Frame(parent, bg=P.PANEL)
+        chat_frame.pack(fill=tk.BOTH, expand=True, padx=S3, pady=(S3, 0))
+
+        # Header
+        hdr = tk.Frame(chat_frame, bg=P.PANEL)
+        hdr.pack(fill=tk.X, pady=(0, S2))
+        tk.Label(hdr, text="سند  Sanad", font=(FONT, 11, "bold"),
+                 bg=P.PANEL, fg=P.ORANGE).pack(side=tk.LEFT)
+        tk.Label(hdr, text="AI Companion", font=(FONT, 8),
+                 bg=P.PANEL, fg=P.FG_DIM).pack(side=tk.RIGHT, anchor=tk.S)
+
+        # Chat display
+        self._chat_display = tk.Text(
+            chat_frame, bg=P.CARD_BG, fg=P.FG, height=8,
+            font=(FONT, 9), relief=tk.FLAT,
+            wrap=tk.WORD, state=tk.DISABLED,
+            padx=S2, pady=S1, spacing1=2, spacing3=2,
+            insertbackground=P.ORANGE,
+            selectbackground="#4a3020",
+        )
+        self._chat_display.tag_configure("user", foreground=P.FG)
+        self._chat_display.tag_configure("sanad", foreground=P.ORANGE_LT)
+        self._chat_display.tag_configure("label", foreground=P.FG_DIM,
+                                         font=(FONT, 8, "bold"))
+        self._chat_display.tag_configure("time", foreground=P.FG_DIM,
+                                         font=(FONT, 7))
+
+        chat_sb = ttk.Scrollbar(chat_frame, orient=tk.VERTICAL,
+                                command=self._chat_display.yview)
+        self._chat_display.configure(yscrollcommand=chat_sb.set)
+
+        # Pack chat display with scrollbar
+        chat_inner = tk.Frame(chat_frame, bg=P.CARD_BG)
+        chat_inner.pack(fill=tk.BOTH, expand=True)
+        self._chat_display.pack(in_=chat_inner, side=tk.LEFT,
+                                fill=tk.BOTH, expand=True)
+        chat_sb.pack(in_=chat_inner, side=tk.RIGHT, fill=tk.Y)
+
+        # Quick action buttons
+        btn_row = tk.Frame(chat_frame, bg=P.PANEL)
+        btn_row.pack(fill=tk.X, pady=(S1, 0))
+
+        qbtn_style = dict(font=(FONT, 8, "bold"), relief=tk.FLAT, bd=0,
+                          cursor="hand2", padx=S2, pady=2)
+
+        tk.Button(btn_row, text="🔍 Scan", bg=P.ORANGE, fg="white",
+                  activebackground=P.ORANGE_LT, activeforeground="white",
+                  command=lambda: self._sanad_send("scan for cylinders"),
+                  **qbtn_style).pack(side=tk.LEFT, padx=(0, S1))
+        tk.Button(btn_row, text="📊 Status", bg="#2a2a2e", fg=P.FG_MID,
+                  activebackground=P.SEP, activeforeground=P.FG,
+                  command=lambda: self._sanad_send("status"),
+                  **qbtn_style).pack(side=tk.LEFT, padx=(0, S1))
+        tk.Button(btn_row, text="❓ Help", bg="#2a2a2e", fg=P.FG_MID,
+                  activebackground=P.SEP, activeforeground=P.FG,
+                  command=lambda: self._sanad_send("help"),
+                  **qbtn_style).pack(side=tk.LEFT)
+
+        # Text input
+        input_row = tk.Frame(chat_frame, bg=P.PANEL)
+        input_row.pack(fill=tk.X, pady=(S1, 0))
+
+        self._chat_entry = tk.Entry(
+            input_row, bg=P.CARD_BG, fg=P.FG,
+            font=(FONT, 9), relief=tk.FLAT, bd=0,
+            insertbackground=P.ORANGE,
+            selectbackground="#4a3020",
+        )
+        self._chat_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
+                              ipady=4, padx=(0, S1))
+        self._chat_entry.insert(0, "Ask Sanad…")
+        self._chat_entry.config(fg=P.FG_DIM)
+        self._chat_entry.bind("<FocusIn>", self._chat_focus_in)
+        self._chat_entry.bind("<FocusOut>", self._chat_focus_out)
+        self._chat_entry.bind("<Return>", self._chat_on_enter)
+
+        send_btn = tk.Button(
+            input_row, text="▶", font=(FONT, 10, "bold"),
+            bg=P.ORANGE, fg="white",
+            activebackground=P.ORANGE_LT, activeforeground="white",
+            relief=tk.FLAT, bd=0, cursor="hand2", padx=6, pady=2,
+            command=self._chat_on_send,
+        )
+        send_btn.pack(side=tk.RIGHT)
+
+        # Initialize the agent
+        self._sanad = SanadAppAgent()
+        self._sanad_ready = False
+
+        # Show welcome message
+        self._chat_add("sanad", "Hello! I'm Sanad (سند), your AI companion. "
+                       "Press Start to begin detection, then ask me to scan.")
+
+    def _sanad_attach_controller(self):
+        """Wire Sanad to the running SystemController (called after start)."""
+        if not self._sanad_ready:
+            self._sanad.attach(self._controller)
+            self._sanad_ready = True
+
+    def _chat_focus_in(self, _event):
+        if self._chat_entry.get() == "Ask Sanad…":
+            self._chat_entry.delete(0, tk.END)
+            self._chat_entry.config(fg=Palette.FG)
+
+    def _chat_focus_out(self, _event):
+        if not self._chat_entry.get().strip():
+            self._chat_entry.delete(0, tk.END)
+            self._chat_entry.insert(0, "Ask Sanad…")
+            self._chat_entry.config(fg=Palette.FG_DIM)
+
+    def _chat_on_enter(self, _event):
+        self._chat_on_send()
+
+    def _chat_on_send(self):
+        text = self._chat_entry.get().strip()
+        if not text or text == "Ask Sanad…":
+            return
+        self._chat_entry.delete(0, tk.END)
+        self._sanad_send(text)
+
+    def _sanad_send(self, text: str):
+        """Send a message to Sanad and display the response."""
+        self._sanad_attach_controller()
+        self._chat_add("user", text)
+
+        # Process on background thread to keep UI responsive
+        def on_result(response):
+            self.after(0, lambda: self._chat_add("sanad", response))
+
+        self._sanad.process_async(text, on_result)
+
+    def _chat_add(self, role: str, text: str):
+        """Append a message to the chat display."""
+        ts = datetime.now().strftime("%H:%M")
+        label = "You" if role == "user" else "Sanad"
+        tag = role  # "user" or "sanad"
+
+        self._chat_display.config(state=tk.NORMAL)
+        self._chat_display.insert(tk.END, f"{label}", "label")
+        self._chat_display.insert(tk.END, f"  {ts}\n", "time")
+        self._chat_display.insert(tk.END, f"{text}\n\n", tag)
+        self._chat_display.see(tk.END)
+        self._chat_display.config(state=tk.DISABLED)
 
     # ── Start / Stop button ───────────────────────────────────────────────────
     # One toggle in the top bar: green Start while the camera is off, red Stop
@@ -1260,6 +1413,7 @@ class HawkSightApp(tk.Tk):
             self._last_log_time  = 0.0
             self._log_write(f"── session started · {camera_label(self._camera)} ──",
                             "div")
+            self._sanad_attach_controller()
             self._poll_id = self.after(30, self._poll_frames)
         else:
             status, log, hint = self._start_problem(*failure)

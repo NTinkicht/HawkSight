@@ -7,33 +7,64 @@ and returns structured results Sanad can speak back.
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 from typing import Optional, Union
 
-from src.core import (
-    DEFAULT_CONF, DEFAULT_MODEL, DetectionModel, DetectionResult,
-    ObjectTracker, VideoSource,
-)
+
+def _load_core():
+    """Try to import the real HawkSight core. Returns None on failure."""
+    try:
+        from src.core import (
+            DEFAULT_CONF, DEFAULT_MODEL, DetectionModel, DetectionResult,
+            ObjectTracker, VideoSource,
+        )
+        return {
+            "DEFAULT_CONF": DEFAULT_CONF,
+            "DEFAULT_MODEL": DEFAULT_MODEL,
+            "DetectionModel": DetectionModel,
+            "DetectionResult": DetectionResult,
+            "ObjectTracker": ObjectTracker,
+            "VideoSource": VideoSource,
+        }
+    except ImportError:
+        return None
+
+
+_CORE = _load_core()
 
 
 class VisionAdapter:
-    """Wraps HawkSight's YOLO pipeline into a callable tool for Sanad."""
+    """Wraps HawkSight's YOLO pipeline into a callable tool for Sanad.
+
+    When ultralytics/YOLO is not installed, falls back to demo mode
+    with simulated detections so the agent loop can still be tested.
+    """
 
     def __init__(self, model_path: Optional[Union[str, Path]] = None,
-                 conf: float = DEFAULT_CONF):
-        self._model_path = str(model_path or DEFAULT_MODEL.path)
-        self._conf = conf
-        self._model: Optional[DetectionModel] = None
-        self._tracker = ObjectTracker()
+                 conf: float = 0.65, demo: bool = False):
+        self._demo = demo or (_CORE is None)
+        if not self._demo and _CORE:
+            self._model_path = str(model_path or _CORE["DEFAULT_MODEL"].path)
+            self._conf = conf
+            self._model = None
+            self._tracker = _CORE["ObjectTracker"]()
+        else:
+            self._demo = True
+        self._loaded = False
 
     def load(self) -> None:
-        """Load the YOLO model. Call once at startup."""
-        self._model = DetectionModel(self._model_path, conf=self._conf)
+        """Load the YOLO model (or activate demo mode)."""
+        if self._demo:
+            self._loaded = True
+            return
+        self._model = _CORE["DetectionModel"](self._model_path, conf=self._conf)
         self._model.load()
+        self._loaded = True
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None and self._model.is_loaded
+        return self._loaded
 
     def detect_from_source(self, source: Union[int, str] = 0,
                            num_frames: int = 5) -> dict:
@@ -65,7 +96,11 @@ class VisionAdapter:
                 "summary": "Detection model is not loaded.",
             }
 
-        video = VideoSource(source)
+        # --- Demo mode: return simulated detections ---
+        if self._demo:
+            return self._demo_detect(source)
+
+        video = _CORE["VideoSource"](source)
         if not video.open():
             return {
                 "success": False,
@@ -109,6 +144,30 @@ class VisionAdapter:
                 parts.append(f"{low} moderate confidence")
             summary = f"{count} gas cylinders detected — {', '.join(parts)}."
 
+        return {
+            "success": True,
+            "source": str(source),
+            "cylinders_found": count,
+            "detections": detections,
+            "summary": summary,
+        }
+
+    def _demo_detect(self, source) -> dict:
+        """Simulated detection for demo/testing without YOLO installed."""
+        count = random.choice([0, 1, 2, 3])
+        detections = [
+            {"confidence": round(random.uniform(0.70, 0.98), 3),
+             "box": (random.randint(50, 400), random.randint(50, 300),
+                     random.randint(80, 150), random.randint(80, 150))}
+            for _ in range(count)
+        ]
+        if count == 0:
+            summary = "[DEMO] No gas cylinders detected in the feed."
+        elif count == 1:
+            c = detections[0]["confidence"]
+            summary = f"[DEMO] 1 gas cylinder detected ({c:.0%} confidence)."
+        else:
+            summary = f"[DEMO] {count} gas cylinders detected."
         return {
             "success": True,
             "source": str(source),

@@ -22,16 +22,28 @@ class SanadAppAgent:
     """Sanad companion wired into the running HawkSight app."""
 
     def __init__(self):
-        self._audit = AuditLogger()
+        try:
+            self._audit = AuditLogger()
+        except Exception:
+            self._audit = None
         self._controller = None          # set via attach()
-        self._last_result = None         # cached DetectionResult
-        self._last_result_time: float = 0
+        self._last_count: int = 0        # fed by the app's poll loop
+        self._last_conf: float = 0.0
+        self._camera_running: bool = False
 
     # ── Attach to the running detection pipeline ──────────────────────
 
     def attach(self, controller) -> None:
         """Bind to a running SystemController so Sanad can read its data."""
         self._controller = controller
+
+    def feed_detection(self, count: int, best_confidence: float) -> None:
+        """Called by the app every frame so Sanad always has fresh data."""
+        self._last_count = count
+        self._last_conf = best_confidence
+
+    def set_camera_running(self, running: bool) -> None:
+        self._camera_running = running
 
     # ── Process a text command ────────────────────────────────────────
 
@@ -51,42 +63,40 @@ class SanadAppAgent:
             response = f"Tool {intent.tool_id} is not wired up yet."
 
         elapsed = (time.time() - start) * 1000
-        self._audit.log(AuditEntry(
-            timestamp=start,
-            query=text,
-            intent=intent.tool_id,
-            tool_used=intent.tool_id if intent.tool_id else None,
-            response=response,
-            duration_ms=elapsed,
-        ))
+        if self._audit:
+            try:
+                self._audit.log(AuditEntry(
+                    timestamp=start,
+                    query=text,
+                    intent=intent.tool_id,
+                    tool_used=intent.tool_id if intent.tool_id else None,
+                    response=response,
+                    duration_ms=elapsed,
+                ))
+            except Exception:
+                pass  # audit is best-effort
         return response
 
     def process_async(self, text: str, callback: Callable[[str], None]) -> None:
         """Run process() on a background thread, then call *callback* on result."""
         def _work():
-            result = self.process(text)
+            try:
+                result = self.process(text)
+            except Exception as exc:
+                result = f"Sanad error: {exc}"
             callback(result)
         threading.Thread(target=_work, daemon=True).start()
 
     # ── Handlers ──────────────────────────────────────────────────────
 
     def _handle_detect(self) -> str:
-        """Read the latest detection from the running pipeline."""
-        if self._controller is None:
-            return "Detection pipeline is not connected."
-
-        if not self._controller.is_running:
+        """Read the latest detection from the fed data."""
+        if not self._camera_running:
             return ("The camera is off. Press Start to begin detection, "
                     "then ask me again.")
 
-        # Read the latest polled frame result
-        data = self._controller.poll_frame()
-        if data is None:
-            return "No frame available yet — the camera may still be starting."
-
-        _frame, result = data
-        count = result.count
-        conf = result.best_confidence
+        count = self._last_count
+        conf = self._last_conf
 
         if count == 0:
             return "All clear — no gas cylinders detected right now."
@@ -99,20 +109,13 @@ class SanadAppAgent:
 
     def _handle_status(self) -> str:
         """Report system status."""
-        if self._controller is None:
-            return "Sanad is running but not connected to detection."
-
-        running = self._controller.is_running
-        fps = self._controller.fps if running else 0
-        cam = "active" if running else "off"
-
-        lines = [
-            f"Camera: {cam}",
-        ]
-        if running:
-            lines.append(f"FPS: {fps:.1f}")
-        lines.append("Vision tool: online")
-        return " · ".join(lines)
+        cam = "active" if self._camera_running else "off"
+        parts = [f"Camera: {cam}"]
+        if self._camera_running and self._controller:
+            fps = self._controller.fps
+            parts.append(f"FPS: {fps:.1f}")
+        parts.append("Vision tool: online")
+        return " · ".join(parts)
 
     def _handle_chat(self, text: str) -> str:
         """Respond to general conversation."""

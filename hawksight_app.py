@@ -1414,6 +1414,7 @@ class HawkSightApp(tk.Tk):
             self._log_write(f"── session started · {camera_label(self._camera)} ──",
                             "div")
             self._sanad_attach_controller()
+            self._sanad.set_camera_running(True)
             self._poll_id = self.after(30, self._poll_frames)
         else:
             status, log, hint = self._start_problem(*failure)
@@ -1439,6 +1440,7 @@ class HawkSightApp(tk.Tk):
         self._sv_best.set("—")
         self._badge.config(text="● OFF", fg=Palette.RED)
         self._reset_alert()
+        self._sanad.set_camera_running(False)
         self._log_write("── session ended ──", "div")
         self.title(APP_TITLE)
 
@@ -1640,6 +1642,9 @@ class HawkSightApp(tk.Tk):
         self._sv_best.set(f"{conf:.0%}" if conf > 0 else "—")
         fps = self._controller.fps
         self._sv_fps.set(f"{fps:.1f}" if fps > 0 else "—")
+
+        # Feed Sanad with the latest detection data
+        self._sanad.feed_detection(n, conf)
 
         if n > 0:
             self.title(f"HawkSight  —  {plural(n, 'gas cylinder')} spotted!")

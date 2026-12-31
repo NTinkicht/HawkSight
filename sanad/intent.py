@@ -6,6 +6,8 @@ Future: LLM-based intent parsing for multi-tool coordination.
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 from typing import Optional
 
@@ -46,7 +48,7 @@ def parse(text: str) -> ParsedIntent:
         A ParsedIntent with the tool_id and params to use.
     """
     lower = text.lower().strip()
-    words = set(lower.split())
+    words = set(re.findall(r"\w+", lower))   # drops "?", "!", "،"
 
     # Check for vision/detection intent
     if words & _VISION_KEYWORDS:

@@ -546,12 +546,18 @@ class HawkSightApp(tk.Tk):
             # "<KeyPress-1>", not "<1>", which would mean mouse button 1.
             for k in {key, key.upper()} if len(key) == 1 else {key}:
                 seq = f"<KeyPress-{k}>"
-                self.bind(seq, lambda _, f=actions[action]: f())
+                self.bind(seq, lambda e, f=actions[action]:
+                          self._on_shortcut(e, f))
                 self._bound_keys.append(seq)
         self._sv_keys.set("Keys:   " + "    ".join(
             f"{key_name(self._keys[a])} = {n}" for a, n, _ in SHORTCUTS))
         for action, btn in self._key_buttons.items():
             btn.config(text=key_name(self._keys[action]))
+
+    def _on_shortcut(self, event, action):
+        # Letters typed into the chat box are text, not shortcuts.
+        if event.widget is not self._chat_entry:
+            action()
 
     def _toggle_fullscreen(self):
         self._is_fullscreen = not self._is_fullscreen
@@ -703,6 +709,8 @@ class HawkSightApp(tk.Tk):
         self._canvas.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
         # Also draws the "Ready!" placeholder once the canvas has a size.
         self._canvas.bind("<Configure>", self._on_canvas_resize)
+        # Clicking the video leaves the chat box, so shortcuts work again.
+        self._canvas.bind("<Button-1>", lambda _: self.focus_set())
 
     # ── Sidebar ───────────────────────────────────────────────────────────────
     # Screenshot preview, detection light, then the log, which takes whatever
@@ -765,9 +773,12 @@ class HawkSightApp(tk.Tk):
         tk.Label(hdr, text="AI Companion", font=(FONT, 8),
                  bg=P.PANEL, fg=P.FG_DIM).pack(side=tk.RIGHT, anchor=tk.S)
 
-        # Chat display
+        # Chat display. The text and scrollbar must be children of chat_inner:
+        # as siblings created before it, they end up hidden behind it.
+        chat_inner = tk.Frame(chat_frame, bg=P.CARD_BG)
+        chat_inner.pack(fill=tk.BOTH, expand=True)
         self._chat_display = tk.Text(
-            chat_frame, bg=P.CARD_BG, fg=P.FG, height=8,
+            chat_inner, bg=P.CARD_BG, fg=P.FG, height=8,
             font=(FONT, 9), relief=tk.FLAT,
             wrap=tk.WORD, state=tk.DISABLED,
             padx=S2, pady=S1, spacing1=2, spacing3=2,
@@ -781,16 +792,12 @@ class HawkSightApp(tk.Tk):
         self._chat_display.tag_configure("time", foreground=P.FG_DIM,
                                          font=(FONT, 7))
 
-        chat_sb = ttk.Scrollbar(chat_frame, orient=tk.VERTICAL,
+        chat_sb = ttk.Scrollbar(chat_inner, orient=tk.VERTICAL,
                                 command=self._chat_display.yview)
         self._chat_display.configure(yscrollcommand=chat_sb.set)
 
-        # Pack chat display with scrollbar
-        chat_inner = tk.Frame(chat_frame, bg=P.CARD_BG)
-        chat_inner.pack(fill=tk.BOTH, expand=True)
-        self._chat_display.pack(in_=chat_inner, side=tk.LEFT,
-                                fill=tk.BOTH, expand=True)
-        chat_sb.pack(in_=chat_inner, side=tk.RIGHT, fill=tk.Y)
+        chat_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._chat_display.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         # Quick action buttons
         btn_row = tk.Frame(chat_frame, bg=P.PANEL)
@@ -879,11 +886,12 @@ class HawkSightApp(tk.Tk):
         self._sanad_attach_controller()
         self._chat_add("user", text)
 
-        # Process on background thread to keep UI responsive
-        def on_result(response):
-            self.after(0, lambda: self._chat_add("sanad", response))
-
-        self._sanad.process_async(text, on_result)
+        # Answers take well under a millisecond, so no thread is needed.
+        try:
+            response = self._sanad.process(text)
+        except Exception as exc:
+            response = f"Something went wrong: {exc}"
+        self._chat_add("sanad", response)
 
     def _chat_add(self, role: str, text: str):
         """Append a message to the chat display."""

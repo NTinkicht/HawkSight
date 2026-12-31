@@ -780,5 +780,38 @@ class KeyboardShortcutTest(AppTestCase):
                     lambda: self.app._btn_power.enabled)
 
 
+class SanadChatTests(AppTestCase):
+    def ask(self, text):
+        self.app._chat_entry.delete(0, tk.END)
+        self.app._chat_entry.insert(0, text)
+        self.app._chat_on_send()
+        return self.app._chat_display.get("1.0", tk.END)
+
+    def test_chat_text_is_not_covered_by_another_widget(self):
+        self.app.update()
+        box = self.app._chat_display
+        top = self.app.winfo_containing(
+            box.winfo_rootx() + box.winfo_width() // 2,
+            box.winfo_rooty() + box.winfo_height() // 2)
+        self.assertIs(top, box)
+
+    def test_replies_appear_in_chat(self):
+        self.assertIn("I'm Sanad, your HawkSight companion", self.ask("hello"))
+        self.assertIn("Camera: off", self.ask("status?"))
+        self.assertIn("The camera is off", self.ask("any cylinders?"))
+
+    def test_scan_reports_what_the_camera_sees(self):
+        self.app._sanad.set_camera_running(True)
+        self.app._sanad.feed_detection(2, 0.91)
+        self.assertIn("2 gas cylinders detected", self.ask("scan"))
+
+    def test_typing_in_chat_does_not_press_shortcuts(self):
+        action = mock.Mock()
+        self.app._on_shortcut(mock.Mock(widget=self.app._chat_entry), action)
+        action.assert_not_called()
+        self.app._on_shortcut(mock.Mock(widget=self.app), action)
+        action.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

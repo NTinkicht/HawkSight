@@ -186,3 +186,11 @@ the video area says what happened and what to do next in plain words.
 - The Camera dropdown shows camera numbers, not device names: OpenCV can't read
   names, and listing them would need an extra package. Up to 6 cameras (0–5)
   are checked.
+
+## Sanad's AI brain (optional, runs on your computer)
+
+1. Install Ollama from https://ollama.com/download
+2. Run `ollama pull qwen3:4b-instruct` (about 2.5 GB, once)
+3. Start HawkSight as usual
+
+Without Ollama, Sanad falls back to simple keyword replies.

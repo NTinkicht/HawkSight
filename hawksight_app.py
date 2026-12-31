@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import threading
 import time
 from datetime import datetime
@@ -808,15 +809,15 @@ class HawkSightApp(tk.Tk):
 
         tk.Button(btn_row, text="🔍 Scan", bg=P.ORANGE, fg="white",
                   activebackground=P.ORANGE_LT, activeforeground="white",
-                  command=lambda: self._sanad_send("scan for cylinders"),
+                  command=lambda: self._sanad_send("scan for cylinders", instant=True),
                   **qbtn_style).pack(side=tk.LEFT, padx=(0, S1))
         tk.Button(btn_row, text="📊 Status", bg="#2a2a2e", fg=P.FG_MID,
                   activebackground=P.SEP, activeforeground=P.FG,
-                  command=lambda: self._sanad_send("status"),
+                  command=lambda: self._sanad_send("status", instant=True),
                   **qbtn_style).pack(side=tk.LEFT, padx=(0, S1))
         tk.Button(btn_row, text="❓ Help", bg="#2a2a2e", fg=P.FG_MID,
                   activebackground=P.SEP, activeforeground=P.FG,
-                  command=lambda: self._sanad_send("help"),
+                  command=lambda: self._sanad_send("help", instant=True),
                   **qbtn_style).pack(side=tk.LEFT)
 
         # Text input
@@ -849,10 +850,12 @@ class HawkSightApp(tk.Tk):
         # Initialize the agent
         self._sanad = SanadAppAgent()
         self._sanad_ready = False
+        self._sanad_busy = False
+        self._ui_jobs = queue.Queue()   # work for the UI from Sanad's thread
 
         # Show welcome message
         self._chat_add("sanad", "Hello! I'm Sanad (سند), your AI companion. "
-                       "Press Start to begin detection, then ask me to scan.")
+                       "Ask me anything, or tell me to start the camera.")
 
     def _sanad_attach_controller(self):
         """Wire Sanad to the running SystemController (called after start)."""
@@ -878,31 +881,128 @@ class HawkSightApp(tk.Tk):
         text = self._chat_entry.get().strip()
         if not text or text == "Ask Sanad…":
             return
+        if self._sanad_busy:      # keep the text until Sanad has answered
+            return
         self._chat_entry.delete(0, tk.END)
         self._sanad_send(text)
 
-    def _sanad_send(self, text: str):
+    def _sanad_send(self, text: str, instant: bool = False):
         """Send a message to Sanad and display the response."""
+        if self._sanad_busy and not instant:
+            return
         self._sanad_attach_controller()
+        self._sanad.basic_detector = self._choice.downloadable
         self._chat_add("user", text)
+        if instant:     # quick buttons: exact detector facts, no AI, no wait
+            self._chat_add("sanad", self._sanad.process(text))
+            return
+        self._sanad_busy = True
+        self._chat_add("sanad", "Thinking…", mark=True)
 
-        # Answers take well under a millisecond, so no thread is needed.
-        try:
-            response = self._sanad.process(text)
-        except Exception as exc:
-            response = f"Something went wrong: {exc}"
-        self._chat_add("sanad", response)
+        # The AI model takes seconds, so it runs on its own thread. That
+        # thread must not touch Tk: it puts work in _ui_jobs instead.
+        def work():
+            try:
+                reply = self._sanad.answer(
+                    text, facts=lambda: self._on_ui_thread(self._sanad_facts),
+                    press=lambda name: self._on_ui_thread(
+                        lambda: self._sanad_press(name)))
+            except Exception as exc:
+                reply = f"Something went wrong: {exc}"
+            self._ui_jobs.put(lambda: self._sanad_reply(reply))
+        threading.Thread(target=work, daemon=True).start()
+        self._run_ui_jobs()
 
-    def _chat_add(self, role: str, text: str):
-        """Append a message to the chat display."""
+    def _on_ui_thread(self, job):
+        """Called from Sanad's thread: run job() on the UI thread, wait for
+        the result."""
+        done = queue.Queue()
+
+        def run():
+            try:
+                done.put((job(), None))
+            except Exception as exc:
+                done.put((None, exc))
+        self._ui_jobs.put(run)
+        value, error = done.get(timeout=30)
+        if error is not None:
+            raise error
+        return value
+
+    def _run_ui_jobs(self):
+        while not self._ui_jobs.empty():
+            self._ui_jobs.get()()
+        if self._sanad_busy:
+            self.after(50, self._run_ui_jobs)
+
+    def _sanad_reply(self, text: str):
+        self._sanad_busy = False
+        self._chat_display.config(state=tk.NORMAL)
+        self._chat_display.delete("thinking.first", "thinking.last")
+        self._chat_display.config(state=tk.DISABLED)
+        self._chat_add("sanad", text)
+
+    def _sanad_facts(self) -> str:
+        """What Sanad is allowed to know, taken from the live app."""
+        if self._starting:
+            camera = "starting, no detections yet"
+        elif self._controller.is_running:
+            camera = "on"
+        else:
+            camera = "off, so nothing is being detected"
+        lines = [f"Time: {datetime.now():%H:%M}", f"Camera: {camera}"]
+        if self._controller.is_running:
+            count, conf = self._sanad.latest
+            lines.append(f"Gas cylinders spotted in view: {count}")
+            if count:
+                lines.append(f"Highest confidence: {conf:.0%}")
+        lines.append(f"Alert threshold: {self._sv_conf.get():.0%}")
+        if self._choice.downloadable:
+            lines.append("Detector: BASIC model that really spots bottles, not "
+                         "gas cylinders. Mention this when reporting results.")
+        else:
+            lines.append("Detector: custom gas cylinder model")
+        return "\n".join(lines)
+
+    def _sanad_press(self, name: str) -> str:
+        """Press a button for Sanad and say truthfully what happened."""
+        if name == "start_camera":
+            if self._controller.is_running:
+                result = "The camera is already on."
+            else:
+                self._on_start()
+                result = ("The camera is starting; no results yet."
+                          if self._starting else "The camera could not start yet.")
+        elif name == "stop_camera":
+            if self._controller.is_running:
+                self._on_stop()
+                result = "The camera is now off."
+            else:
+                result = "The camera is not running."
+        elif name == "take_screenshot":
+            if not self._controller.is_running or self._last_frame is None:
+                result = "No screenshot: the camera is not showing a picture."
+            else:
+                before = self._shot_path
+                self._on_snapshot()
+                result = ("Screenshot saved." if self._shot_path != before
+                          else "The screenshot could not be saved.")
+        else:
+            result = "Not done: unknown button."
+        self._sanad.record_action(name, result)
+        return result
+
+    def _chat_add(self, role: str, text: str, mark: bool = False):
+        """Append a message; mark=True lets _sanad_reply replace it later."""
         ts = datetime.now().strftime("%H:%M")
         label = "You" if role == "user" else "Sanad"
         tag = role  # "user" or "sanad"
 
         self._chat_display.config(state=tk.NORMAL)
-        self._chat_display.insert(tk.END, f"{label}", "label")
-        self._chat_display.insert(tk.END, f"  {ts}\n", "time")
-        self._chat_display.insert(tk.END, f"{text}\n\n", tag)
+        extra = ("thinking",) if mark else ()
+        self._chat_display.insert(tk.END, f"{label}", ("label", *extra))
+        self._chat_display.insert(tk.END, f"  {ts}\n", ("time", *extra))
+        self._chat_display.insert(tk.END, f"{text}\n\n", (tag, *extra))
         self._chat_display.see(tk.END)
         self._chat_display.config(state=tk.DISABLED)
 

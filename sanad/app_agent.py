@@ -4,17 +4,17 @@ Unlike the full SanadAgent, this version:
 - Takes text input only (no microphone)
 - Reads detection results from the existing SystemController
   instead of opening its own camera
-- Runs process() on a background thread so the UI stays responsive
+- Answers with a local AI model (sanad/brain.py), falling back to keywords
 """
 
 from __future__ import annotations
 
 import time
-import threading
 from datetime import datetime
 from typing import Callable, Optional
 
 from sanad.audit import AuditEntry, AuditLogger
+from sanad.brain import DEFAULT_MODEL, BrainUnavailable, SanadBrain
 from sanad.intent import parse
 
 
@@ -26,6 +26,9 @@ class SanadAppAgent:
             self._audit = AuditLogger()
         except Exception:
             self._audit = None
+        self._brain = SanadBrain()
+        self._told_offline = False
+        self.basic_detector = False      # True: stock model, spots bottles
         self._controller = None          # set via attach()
         self._last_count: int = 0        # fed by the app's poll loop
         self._last_conf: float = 0.0
@@ -42,8 +45,13 @@ class SanadAppAgent:
         self._last_count = count
         self._last_conf = best_confidence
 
+    @property
+    def latest(self) -> tuple[int, float]:
+        return self._last_count, self._last_conf
+
     def set_camera_running(self, running: bool) -> None:
         self._camera_running = running
+        self.feed_detection(0, 0.0)      # never report an old session
 
     # ── Process a text command ────────────────────────────────────────
 
@@ -62,30 +70,40 @@ class SanadAppAgent:
         else:
             response = f"Tool {intent.tool_id} is not wired up yet."
 
-        elapsed = (time.time() - start) * 1000
+        self._record(start, text, intent.tool_id, intent.tool_id, response)
+        return response
+
+    def answer(self, text: str, facts: Callable[[], str],
+               press: Callable[[str], str]) -> str:
+        """Answer with the local AI model, or with the simple keyword replies
+        when it isn't available. Slow: call it from a background thread."""
+        start = time.time()
+        try:
+            response = self._brain.ask(text, facts, press)
+        except BrainUnavailable as exc:
+            response = self.process(text)
+            if not self._told_offline:
+                self._told_offline = True
+                response += ("\n\n(Basic mode: my AI brain is not available. "
+                             "Install Ollama, then run: "
+                             f"ollama pull {DEFAULT_MODEL})\n[{exc}]")
+            return response
+        self._told_offline = False
+        self._record(start, text, "ai_chat", None, response)
+        return response
+
+    def _record(self, start, text, intent, tool, response) -> None:
         if self._audit:
             try:
                 self._audit.log(AuditEntry(
-                    timestamp=start,
-                    query=text,
-                    intent=intent.tool_id,
-                    tool_used=intent.tool_id if intent.tool_id else None,
-                    response=response,
-                    duration_ms=elapsed,
-                ))
+                    timestamp=start, query=text, intent=intent,
+                    tool_used=tool, response=response,
+                    duration_ms=(time.time() - start) * 1000))
             except Exception:
                 pass  # audit is best-effort
-        return response
 
-    def process_async(self, text: str, callback: Callable[[str], None]) -> None:
-        """Run process() on a background thread, then call *callback* on result."""
-        def _work():
-            try:
-                result = self.process(text)
-            except Exception as exc:
-                result = f"Sanad error: {exc}"
-            callback(result)
-        threading.Thread(target=_work, daemon=True).start()
+    def record_action(self, name: str, result: str) -> None:
+        self._record(time.time(), "", "button", name, result)
 
     # ── Handlers ──────────────────────────────────────────────────────
 
@@ -97,15 +115,18 @@ class SanadAppAgent:
 
         count = self._last_count
         conf = self._last_conf
+        note = ("\nNote: the basic detector is in use. It spots bottles, "
+                "not gas cylinders." if self.basic_detector else "")
 
         if count == 0:
-            return "All clear — no gas cylinders detected right now."
+            return ("No gas cylinders spotted in view right now. "
+                    "That does not mean the area is safe." + note)
         elif count == 1:
             return (f"Alert: 1 gas cylinder detected "
-                    f"({conf:.0%} confidence).")
+                    f"({conf:.0%} confidence)." + note)
         else:
             return (f"Alert: {count} gas cylinders detected. "
-                    f"Highest confidence: {conf:.0%}.")
+                    f"Highest confidence: {conf:.0%}." + note)
 
     def _handle_status(self) -> str:
         """Report system status."""

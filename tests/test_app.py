@@ -1,8 +1,10 @@
 """GUI tests for HawkSightApp. Skipped when Tk can't open a window."""
 
 import dataclasses
+import http.server
 import json
 import tempfile
+import threading
 import time
 import tkinter as tk
 import unittest
@@ -780,12 +782,67 @@ class KeyboardShortcutTest(AppTestCase):
                     lambda: self.app._btn_power.enabled)
 
 
+class FakeOllama:
+    """A local server that answers like Ollama with scripted messages."""
+
+    def __init__(self, *messages):
+        self.requests = []
+        script, seen = list(messages), self.requests
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def reply(self, data):
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.reply({"models": [{"name": "qwen3:4b-instruct"}]})
+
+            def do_POST(self):
+                size = int(self.headers["Content-Length"])
+                seen.append(json.loads(self.rfile.read(size)))
+                self.reply({"message": script.pop(0)})
+
+            def log_message(self, *_):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def say(text):
+    return {"role": "assistant", "content": text}
+
+
+def press(name):
+    return {"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": name, "arguments": {}}}]}
+
+
 class SanadChatTests(AppTestCase):
+    def setUp(self):
+        super().setUp()
+        # Nothing listens here: tests never reach a real Ollama.
+        self.app._sanad._brain._url = "http://127.0.0.1:9"
+
+    def connect(self, *messages):
+        fake = FakeOllama(*messages)
+        self.addCleanup(fake.server.server_close)
+        self.addCleanup(fake.server.shutdown)
+        self.app._sanad._brain._url = fake.url
+        return fake
+
     def ask(self, text):
         self.app._chat_entry.delete(0, tk.END)
         self.app._chat_entry.insert(0, text)
         self.app._chat_on_send()
-        return self.app._chat_display.get("1.0", tk.END)
+        self.assertTrue(_pump_until(self.app, lambda: not self.app._sanad_busy))
+        chat = self.app._chat_display.get("1.0", tk.END)
+        self.assertNotIn("Thinking", chat)
+        return chat
 
     def test_chat_text_is_not_covered_by_another_widget(self):
         self.app.update()
@@ -795,15 +852,60 @@ class SanadChatTests(AppTestCase):
             box.winfo_rooty() + box.winfo_height() // 2)
         self.assertIs(top, box)
 
-    def test_replies_appear_in_chat(self):
-        self.assertIn("I'm Sanad, your HawkSight companion", self.ask("hello"))
+    def test_without_ollama_keyword_replies_still_work(self):
+        chat = self.ask("hello")
+        self.assertIn("I'm Sanad, your HawkSight companion", chat)
+        self.assertIn("ollama pull", chat)
         self.assertIn("Camera: off", self.ask("status?"))
-        self.assertIn("The camera is off", self.ask("any cylinders?"))
+        self.assertEqual(self.ask("any cylinders?").count("ollama pull"), 1)
 
-    def test_scan_reports_what_the_camera_sees(self):
+    def test_scan_button_reports_what_the_camera_sees(self):
         self.app._sanad.set_camera_running(True)
         self.app._sanad.feed_detection(2, 0.91)
-        self.assertIn("2 gas cylinders detected", self.ask("scan"))
+        self.app._sanad_send("scan for cylinders", instant=True)
+        self.assertIn("2 gas cylinders detected",
+                      self.app._chat_display.get("1.0", tk.END))
+
+    def test_scan_button_while_thinking_keeps_its_answer(self):
+        self.connect(say("All good."))
+        self.app._sanad_send("hey")
+        self.app._sanad_send("scan for cylinders", instant=True)
+        _pump_until(self.app, lambda: not self.app._sanad_busy)
+        chat = self.app._chat_display.get("1.0", tk.END)
+        self.assertIn("The camera is off", chat)
+        self.assertIn("All good.", chat)
+        self.assertNotIn("Thinking", chat)
+
+    def test_ai_gets_live_facts_and_remembers_the_conversation(self):
+        fake = self.connect(say("<think>hmm</think>**Hi** Majed"), say("Majed"))
+        chat = self.ask("my name is Majed")
+        self.assertIn("Hi Majed", chat)
+        self.assertNotIn("hmm", chat)
+        self.assertIn("my name is Majed", chat)
+        self.ask("what is my name")
+        first, second = fake.requests
+        self.assertIn("Camera: off", first["messages"][0]["content"])
+        self.assertIn("my name is Majed",
+                      [m["content"] for m in second["messages"]])
+
+    def test_ai_can_start_and_stop_the_camera(self):
+        fake = self.connect(press("start_camera"), say("Starting it now."),
+                            press("stop_camera"), say("It is off."))
+        with mock.patch.object(hawksight_app, "VideoSource", FakeVideo):
+            self.fake_detector()
+            self.assertIn("Starting it now.", self.ask("start the camera"))
+            self.assertTrue(_pump_until(
+                self.app, lambda: self.app._controller.is_running))
+            self.assertIn("The camera is starting",
+                          fake.requests[1]["messages"][-1]["content"])
+            self.ask("turn it off")
+            self.assertFalse(self.app._controller.is_running)
+
+    def test_ai_cannot_stop_the_camera_unless_asked(self):
+        self.connect(press("stop_camera"), say("Hello."))
+        with mock.patch.object(self.app, "_on_stop") as stop:
+            self.ask("how are you")
+        stop.assert_not_called()
 
     def test_typing_in_chat_does_not_press_shortcuts(self):
         action = mock.Mock()

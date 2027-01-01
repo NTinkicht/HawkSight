@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import threading
@@ -29,8 +30,8 @@ from sanad.app_agent import SanadAppAgent
 
 _ROOT      = Path(__file__).parent
 ASSETS_DIR = _ROOT / "assets"
-LOGO_PNG   = ASSETS_DIR / "HawkSight_Logo.png"
-LOGO_ICO   = ASSETS_DIR / "HawkSight_Logo.ico"
+LOGO_PNG   = ASSETS_DIR / "HawkSight_Logo_Blue.png"
+LOGO_ICO   = ASSETS_DIR / "HawkSight_Logo_Blue.ico"
 SNAP_DIR   = _ROOT / "snapshots"
 # Choices remembered between runs (git-ignored).
 SETTINGS_FILE = _ROOT / "settings.json"
@@ -125,29 +126,144 @@ MONO = "Consolas"
 
 
 class Palette:
-    """ "Soft Dark" colours (easy on the eyes), shared by every widget."""
-    BG        = "#0c0c0e"   # near-black, not pure black
-    HEADER    = "#111113"
-    PANEL     = "#151517"
-    CARD_BG   = "#1e1e20"
-    SEP       = "#2a2a2c"
-    ORANGE    = "#e07818"   # softer, less saturated than #ff6b00
-    ORANGE_LT = "#e89830"
-    ORANGE_DK = "#a85e10"
+    """ Dark titanium with light blue, shared by every widget."""
+    BG        = "#16191c"
+    HEADER    = "#1c2024"
+    PANEL     = "#23282d"
+    CARD_BG   = "#2b3036"
+    SEP       = "#4a525a"
+    ACCENT    = "#6cc8ff"   # light blue
+    ACCENT_LT = "#a3ddff"
+    ACCENT_DK = "#3a8fc4"
     GREEN     = "#27ae67"   # muted, not neon
     GREEN_DK  = "#186a3b"
     RED       = "#c0392b"   # calmer red
     RED_DK    = "#6e1c16"
-    FG        = "#d8d8d8"
-    FG_MID    = "#b4b4b4"   # secondary text, ~7:1 on PANEL
-    FG_DIM    = "#9a9a9a"   # labels and hints, >= 4.5:1 on PANEL and CARD_BG
-    FG_SOFT   = "#a0a0a2"   # messages on the video area
+    FG        = "#f1f3f5"
+    FG_MID    = "#c8cdd2"   # secondary text, ~7:1 on PANEL
+    FG_DIM    = "#a5adb5"   # labels and hints, >= 4.5:1 on PANEL and CARD_BG
+    FG_SOFT   = "#b5bcc3"   # messages on the video area
     WARN      = "#e8705f"
 
     # Detection light: blinks red while a cylinder is spotted.
-    LIGHT_OFF = "#4a4a4c"
+    LIGHT_OFF = "#59626b"
     LIGHT_ON  = "#ff3b30"
     LIGHT_DIM = "#8a1c16"
+
+    ON_GREEN  = "#ffffff"   # text on the Start / Continue buttons
+    ON_ACCENT = "#06202f"   # text on top of ACCENT / ACCENT_LT
+    ACTION    = "#6cc8ff"   # Scan and Send buttons
+    ACTION_LT = "#a3ddff"
+    ON_ACTION = "#06202f"
+    SANAD     = "#6cc8ff"   # Sanad's name
+    BUBBLE_SANAD    = "#3d454d"   # chat bubbles and the text in them
+    BUBBLE_SANAD_FG = "#f1f3f5"
+    BUBBLE_USER     = "#6cc8ff"
+    BUBBLE_USER_FG  = "#06202f"
+    OFF_FG    = "#7f8890"   # text on a disabled button
+    BTN       = "#3a4249"   # quiet secondary buttons
+    SELECT    = "#1f4f6b"   # selected text background
+    SNAP      = "#5dade2"   # "screenshot saved" log lines
+    VIDEO_BG  = "#101316"
+
+    # Camera drawing shown while the video is idle.
+    ICON_BODY = "#30373d"
+    ICON_LINE = "#6b747d"
+    ICON_TEXT = "#a5adb5"
+
+
+# ─── Chat bubbles ────────────────────────────────────────────────────────────
+
+class ChatView(tk.Canvas):
+    """A scrolling chat with rounded bubbles: Sanad left, the user right.
+    Right-click a bubble to copy its text."""
+
+    PAD, GAP, RADIUS, MARGIN = 10, 12, 12, 8
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent, highlightthickness=0, bd=0,
+                         yscrollincrement=1, **kw)
+        self._messages: list[dict] = []
+        self.bind("<Configure>", lambda _: self._redraw())
+        self.bind("<MouseWheel>", self._on_wheel)
+
+    def _on_wheel(self, event):
+        if self.yview() != (0.0, 1.0):       # nothing to scroll otherwise
+            self.yview_scroll(int(-event.delta / 2), "units")
+
+    def add(self, role: str, text: str, temporary: bool = False):
+        self._messages.append(dict(
+            role=role, text=text, temporary=temporary,
+            time=datetime.now().strftime("%H:%M")))
+        self._redraw()
+
+    def drop_temporary(self):
+        self._messages = [m for m in self._messages if not m["temporary"]]
+        self._redraw()
+
+    @property
+    def text(self) -> str:
+        return "\n".join(m["text"] for m in self._messages)
+
+    def _redraw(self):
+        self.delete("all")
+        width = self.winfo_width()
+        if width < 60:                       # not laid out yet
+            return
+        y = self.MARGIN
+        for message in self._messages:
+            y = self._draw(message, y, width) + self.GAP
+        self.configure(scrollregion=(0, 0, width,
+                                     max(y, self.winfo_height())))
+        self.yview_moveto(1.0)
+
+    def _draw(self, message: dict, y: int, width: int) -> int:
+        P, pad, edge = Palette, self.PAD, self.MARGIN
+        mine = message["role"] == "user"
+        fill, color = ((P.BUBBLE_USER, P.BUBBLE_USER_FG) if mine
+                       else (P.BUBBLE_SANAD, P.BUBBLE_SANAD_FG))
+        side = width - edge if mine else edge
+        name = self.create_text(
+            side, y, anchor=tk.NE if mine else tk.NW, font=(FONT, 8),
+            text=f"{'You' if mine else 'Sanad'}  {message['time']}",
+            fill=P.FG_DIM)
+        y = self.bbox(name)[3] + 3
+        # The first letter decides the direction: "Hi, I'm سند" is English.
+        first = next((c for c in message["text"] if c.isalpha()), "")
+        arabic = "\u0600" <= first <= "\u06ff"
+        label = self.create_text(
+            0, 0, anchor=tk.NW, text=message["text"], fill=color,
+            font=(FONT, 10), justify=tk.RIGHT if arabic else tk.LEFT,
+            width=int(width * 0.84) - 2 * pad)
+        x1, y1, x2, y2 = self.bbox(label)
+        w, h = x2 - x1 + 2 * pad, y2 - y1 + 2 * pad - 4
+        left = side - w if mine else side
+        bubble = self._rounded(left, y, left + w, y + h, mine, fill)
+        self.coords(label, left + pad - x1, y + pad - 2 - y1)
+        self.tag_raise(label)
+        for item in (bubble, label):
+            self.tag_bind(item, "<Button-3>",
+                          lambda _, t=message["text"]: self._copy(t))
+        return y + h
+
+    def _rounded(self, x1, y1, x2, y2, mine, fill):
+        """A rounded box whose top corner nearest the speaker is squarer."""
+        big = min(self.RADIUS, (y2 - y1) // 2)
+        corners = ((x1, y1, 180, big if mine else 3),
+                   (x2, y1, 270, 3 if mine else big),
+                   (x2, y2, 0, big), (x1, y2, 90, big))
+        points = []
+        for cx, cy, start, r in corners:
+            ox = cx + r if cx == x1 else cx - r
+            oy = cy + r if cy == y1 else cy - r
+            for step in range(0, 91, 10):
+                angle = math.radians(start + step)
+                points += [ox + r * math.cos(angle), oy + r * math.sin(angle)]
+        return self.create_polygon(points, fill=fill, outline=fill)
+
+    def _copy(self, text: str):
+        self.clipboard_clear()
+        self.clipboard_append(text)
 
 
 # ─── DisplayManager ──────────────────────────────────────────────────────────
@@ -191,37 +307,37 @@ class DisplayManager:
         self._canvas.create_rectangle(
             cx - bw // 2, cy - bh // 2,
             cx + bw // 2, cy + bh // 2,
-            fill="#2e2e30", outline="#4a4a4c", width=2,
+            fill=Palette.ICON_BODY, outline=Palette.ICON_LINE, width=2,
         )
         # Viewfinder bump
         self._canvas.create_rectangle(
             cx - 26, cy - bh // 2 - 16,
             cx + 26, cy - bh // 2,
-            fill="#2e2e30", outline="#4a4a4c", width=2,
+            fill=Palette.ICON_BODY, outline=Palette.ICON_LINE, width=2,
         )
         # Shutter button
         self._canvas.create_oval(
             cx + bw // 2 - 30, cy - bh // 2 + 8,
             cx + bw // 2 - 12, cy - bh // 2 + 24,
-            fill="#3a3a3c", outline="#545456",
+            fill=Palette.ICON_LINE, outline=Palette.ICON_LINE,
         )
         # Lens ring outer
         r = 32
         self._canvas.create_oval(
             cx - r, cy - r, cx + r, cy + r,
-            fill="#262628", outline="#464648", width=2,
+            fill=Palette.ICON_BODY, outline=Palette.ICON_LINE, width=2,
         )
         # Lens ring middle
         r2 = 20
         self._canvas.create_oval(
             cx - r2, cy - r2, cx + r2, cy + r2,
-            fill="#2c2c2e", outline="#5a5a5c", width=1,
+            fill=Palette.ICON_BODY, outline=Palette.ICON_LINE, width=1,
         )
-        # Lens centre — brand orange dot
+        # Lens centre — accent dot
         r3 = 7
         self._canvas.create_oval(
             cx - r3, cy - r3, cx + r3, cy + r3,
-            fill=Palette.ORANGE, outline="",
+            fill=Palette.ACCENT, outline="",
         )
 
         # Prompt text
@@ -233,7 +349,7 @@ class DisplayManager:
         self._canvas.create_text(
             cx, cy + bh // 2 + 52,
             text="Press  ▶ Start  at the top to begin",
-            fill="#8a8a8c", font=(FONT, 9),
+            fill=Palette.ICON_TEXT, font=(FONT, 9),
         )
 
     def show_message(self, title: str, hint: str = "",
@@ -398,7 +514,7 @@ class HawkSightApp(tk.Tk):
     # Spacing scale (px): every gap in the layout is one of these.
     S1, S2, S3, S4 = 4, 8, 12, 16
 
-    SIDEBAR_W = 278
+    SIDEBAR_W = 320
 
     def __init__(self):
         super().__init__()
@@ -476,12 +592,12 @@ class HawkSightApp(tk.Tk):
             foreground=[("disabled", P.FG_DIM), ("readonly", P.FG)],
             selectbackground=[("readonly", P.CARD_BG)],
             selectforeground=[("readonly", P.FG)],
-            bordercolor=[("focus", P.ORANGE)],
+            bordercolor=[("focus", P.ACCENT)],
             arrowcolor=[("disabled", P.FG_DIM)],
         )
-        style.configure("TScale", background=P.ORANGE,
+        style.configure("TScale", background=P.ACCENT,
                         troughcolor=P.CARD_BG, bordercolor=P.SEP,
-                        lightcolor=P.ORANGE, darkcolor=P.ORANGE_DK)
+                        lightcolor=P.ACCENT, darkcolor=P.ACCENT_DK)
         style.configure("Dark.TNotebook", background=P.PANEL,
                         borderwidth=0, bordercolor=P.SEP,
                         lightcolor=P.PANEL, darkcolor=P.PANEL,
@@ -493,22 +609,22 @@ class HawkSightApp(tk.Tk):
         style.map("Dark.TNotebook.Tab",
                   background=[("selected", P.PANEL),
                               ("active", P.SEP)],
-                  foreground=[("selected", P.ORANGE),
+                  foreground=[("selected", P.ACCENT),
                               ("active", P.FG)],
-                  lightcolor=[("selected", P.ORANGE)],
+                  lightcolor=[("selected", P.ACCENT)],
                   expand=[("selected", (0, 0, 0, 0))])
         style.configure("Vertical.TScrollbar", background=P.SEP,
                         troughcolor=P.CARD_BG, bordercolor=P.CARD_BG,
                         arrowcolor=P.FG_MID, lightcolor=P.SEP,
                         darkcolor=P.SEP, gripcount=0)
         style.map("Vertical.TScrollbar",
-                  background=[("pressed", P.ORANGE_DK),
+                  background=[("pressed", P.ACCENT_DK),
                               ("active", P.FG_DIM), ("!active", P.SEP)])
         # The dropdown list is a plain Tk listbox, styled through the option db.
         self.option_add("*TCombobox*Listbox.background", P.CARD_BG)
         self.option_add("*TCombobox*Listbox.foreground", P.FG)
-        self.option_add("*TCombobox*Listbox.selectBackground", P.ORANGE)
-        self.option_add("*TCombobox*Listbox.selectForeground", "white")
+        self.option_add("*TCombobox*Listbox.selectBackground", P.ACCENT)
+        self.option_add("*TCombobox*Listbox.selectForeground", P.ON_ACCENT)
         self.option_add("*TCombobox*Listbox.font", (FONT, 9))
 
     # ── Keyboard shortcuts ────────────────────────────────────────────────────
@@ -588,8 +704,8 @@ class HawkSightApp(tk.Tk):
         hdr = tk.Frame(self, bg=P.HEADER)
         hdr.pack(fill=tk.X, side=tk.TOP)
 
-        # Orange accent line at bottom of header
-        tk.Frame(hdr, bg=P.ORANGE, height=2).pack(side=tk.BOTTOM, fill=tk.X)
+        # Accent line at bottom of header
+        tk.Frame(hdr, bg=P.ACCENT, height=2).pack(side=tk.BOTTOM, fill=tk.X)
 
         inner = tk.Frame(hdr, bg=P.HEADER)
         inner.pack(fill=tk.BOTH, expand=True, padx=S4, pady=S2)
@@ -604,9 +720,9 @@ class HawkSightApp(tk.Tk):
         name_row = tk.Frame(inner, bg=P.HEADER)
         name_row.pack(side=tk.LEFT)
         tk.Label(name_row, text="HAWK", font=(FONT, 20, "bold"),
-                 bg=P.HEADER, fg=P.ORANGE).pack(side=tk.LEFT)
-        tk.Label(name_row, text="SIGHT", font=(FONT, 20, "bold"),
                  bg=P.HEADER, fg=P.FG).pack(side=tk.LEFT)
+        tk.Label(name_row, text="SIGHT", font=(FONT, 20, "bold"),
+                 bg=P.HEADER, fg=P.ACCENT).pack(side=tk.LEFT)
 
         # Right side: FPS counter + status badge + Settings
         right = tk.Frame(inner, bg=P.HEADER)
@@ -617,8 +733,8 @@ class HawkSightApp(tk.Tk):
         tools = tk.Frame(inner, bg=P.HEADER)
         tools.pack(side=tk.LEFT, expand=True)
         pill = dict(parent_bg=P.HEADER, bg=P.CARD_BG, fg=P.FG,
-                    hover_bg=P.ORANGE, hover_fg="white",
-                    off_bg=P.PANEL, off_fg="#77777a",
+                    hover_bg=P.ACCENT, hover_fg=P.ON_ACCENT,
+                    off_bg=P.PANEL, off_fg=Palette.OFF_FG,
                     font=(FONT, 10, "bold"), padx=18, pady=8)
         self._btn_power = PillButton(
             tools, self.POWER_START, self._on_power,
@@ -701,11 +817,11 @@ class HawkSightApp(tk.Tk):
         outer = tk.Frame(parent, bg=Palette.BG)
         outer.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, self.S3))
 
-        self._border = tk.Frame(outer, bg=Palette.ORANGE)
+        self._border = tk.Frame(outer, bg=Palette.ACCENT)
         self._border.pack(fill=tk.BOTH, expand=True)
 
         self._canvas = tk.Canvas(
-            self._border, bg="#09090a", highlightthickness=0
+            self._border, bg=Palette.VIDEO_BG, highlightthickness=0
         )
         self._canvas.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
         # Also draws the "Ready!" placeholder once the canvas has a size.
@@ -770,7 +886,7 @@ class HawkSightApp(tk.Tk):
         hdr = tk.Frame(chat_frame, bg=P.PANEL)
         hdr.pack(fill=tk.X, pady=(0, S2))
         tk.Label(hdr, text="سند  Sanad", font=(FONT, 11, "bold"),
-                 bg=P.PANEL, fg=P.ORANGE).pack(side=tk.LEFT)
+                 bg=P.PANEL, fg=P.SANAD).pack(side=tk.LEFT)
         tk.Label(hdr, text="AI Companion", font=(FONT, 8),
                  bg=P.PANEL, fg=P.FG_DIM).pack(side=tk.RIGHT, anchor=tk.S)
 
@@ -778,21 +894,8 @@ class HawkSightApp(tk.Tk):
         # as siblings created before it, they end up hidden behind it.
         chat_inner = tk.Frame(chat_frame, bg=P.CARD_BG)
         chat_inner.pack(fill=tk.BOTH, expand=True)
-        self._chat_display = tk.Text(
-            chat_inner, bg=P.CARD_BG, fg=P.FG, height=8,
-            font=(FONT, 9), relief=tk.FLAT,
-            wrap=tk.WORD, state=tk.DISABLED,
-            padx=S2, pady=S1, spacing1=2, spacing3=2,
-            insertbackground=P.ORANGE,
-            selectbackground="#4a3020",
-        )
-        self._chat_display.tag_configure("user", foreground=P.FG)
-        self._chat_display.tag_configure("sanad", foreground=P.ORANGE_LT)
-        self._chat_display.tag_configure("label", foreground=P.FG_DIM,
-                                         font=(FONT, 8, "bold"))
-        self._chat_display.tag_configure("time", foreground=P.FG_DIM,
-                                         font=(FONT, 7))
-
+        self._chat_display = ChatView(chat_inner, bg=P.CARD_BG, width=10,
+                                      height=150)
         chat_sb = ttk.Scrollbar(chat_inner, orient=tk.VERTICAL,
                                 command=self._chat_display.yview)
         self._chat_display.configure(yscrollcommand=chat_sb.set)
@@ -807,15 +910,15 @@ class HawkSightApp(tk.Tk):
         qbtn_style = dict(font=(FONT, 8, "bold"), relief=tk.FLAT, bd=0,
                           cursor="hand2", padx=S2, pady=2)
 
-        tk.Button(btn_row, text="🔍 Scan", bg=P.ORANGE, fg="white",
-                  activebackground=P.ORANGE_LT, activeforeground="white",
+        tk.Button(btn_row, text="🔍 Scan", bg=P.ACTION, fg=P.ON_ACTION,
+                  activebackground=P.ACTION_LT, activeforeground=P.ON_ACTION,
                   command=lambda: self._sanad_send("scan for cylinders", instant=True),
                   **qbtn_style).pack(side=tk.LEFT, padx=(0, S1))
-        tk.Button(btn_row, text="📊 Status", bg="#2a2a2e", fg=P.FG_MID,
+        tk.Button(btn_row, text="📊 Status", bg=Palette.BTN, fg=P.FG_MID,
                   activebackground=P.SEP, activeforeground=P.FG,
                   command=lambda: self._sanad_send("status", instant=True),
                   **qbtn_style).pack(side=tk.LEFT, padx=(0, S1))
-        tk.Button(btn_row, text="❓ Help", bg="#2a2a2e", fg=P.FG_MID,
+        tk.Button(btn_row, text="❓ Help", bg=Palette.BTN, fg=P.FG_MID,
                   activebackground=P.SEP, activeforeground=P.FG,
                   command=lambda: self._sanad_send("help", instant=True),
                   **qbtn_style).pack(side=tk.LEFT)
@@ -827,8 +930,8 @@ class HawkSightApp(tk.Tk):
         self._chat_entry = tk.Entry(
             input_row, bg=P.CARD_BG, fg=P.FG,
             font=(FONT, 9), relief=tk.FLAT, bd=0,
-            insertbackground=P.ORANGE,
-            selectbackground="#4a3020",
+            insertbackground=P.SANAD,
+            selectbackground=Palette.SELECT,
         )
         self._chat_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
                               ipady=4, padx=(0, S1))
@@ -840,8 +943,8 @@ class HawkSightApp(tk.Tk):
 
         send_btn = tk.Button(
             input_row, text="▶", font=(FONT, 10, "bold"),
-            bg=P.ORANGE, fg="white",
-            activebackground=P.ORANGE_LT, activeforeground="white",
+            bg=P.ACTION, fg=P.ON_ACTION,
+            activebackground=P.ACTION_LT, activeforeground=P.ON_ACTION,
             relief=tk.FLAT, bd=0, cursor="hand2", padx=6, pady=2,
             command=self._chat_on_send,
         )
@@ -937,9 +1040,7 @@ class HawkSightApp(tk.Tk):
 
     def _sanad_reply(self, text: str):
         self._sanad_busy = False
-        self._chat_display.config(state=tk.NORMAL)
-        self._chat_display.delete("thinking.first", "thinking.last")
-        self._chat_display.config(state=tk.DISABLED)
+        self._chat_display.drop_temporary()
         self._chat_add("sanad", text)
 
     def _sanad_facts(self) -> str:
@@ -993,18 +1094,8 @@ class HawkSightApp(tk.Tk):
         return result
 
     def _chat_add(self, role: str, text: str, mark: bool = False):
-        """Append a message; mark=True lets _sanad_reply replace it later."""
-        ts = datetime.now().strftime("%H:%M")
-        label = "You" if role == "user" else "Sanad"
-        tag = role  # "user" or "sanad"
-
-        self._chat_display.config(state=tk.NORMAL)
-        extra = ("thinking",) if mark else ()
-        self._chat_display.insert(tk.END, f"{label}", ("label", *extra))
-        self._chat_display.insert(tk.END, f"  {ts}\n", ("time", *extra))
-        self._chat_display.insert(tk.END, f"{text}\n\n", (tag, *extra))
-        self._chat_display.see(tk.END)
-        self._chat_display.config(state=tk.DISABLED)
+        """Show a message; mark=True is removed when Sanad's reply arrives."""
+        self._chat_display.add(role, text, temporary=mark)
 
     # ── Start / Stop button ───────────────────────────────────────────────────
     # One toggle in the top bar: green Start while the camera is off, red Stop
@@ -1015,11 +1106,11 @@ class HawkSightApp(tk.Tk):
     def _set_power_look(self, running: bool):
         P = Palette
         if running:
-            look = (self.POWER_STOP, P.RED, P.RED_DK)
+            look = (self.POWER_STOP, P.RED, P.RED_DK, "white")
         else:
-            look = (self.POWER_START, P.GREEN, P.GREEN_DK)
-        text, bg, hover_bg = look
-        self._btn_power.set_look(text, bg=bg, fg="white", hover_bg=hover_bg)
+            look = (self.POWER_START, P.GREEN, P.GREEN_DK, P.ON_GREEN)
+        text, bg, hover_bg, fg = look
+        self._btn_power.set_look(text, bg=bg, fg=fg, hover_bg=hover_bg)
         self._btn_power.set_enabled(True)
 
     def _on_power(self):
@@ -1084,7 +1175,7 @@ class HawkSightApp(tk.Tk):
             cell, text="⟳ Find cameras", font=(FONT, 9),
             bg=P.CARD_BG, fg=P.FG,
             disabledforeground=P.FG_DIM,
-            activebackground=P.SEP, activeforeground=P.ORANGE_LT,
+            activebackground=P.SEP, activeforeground=P.ACCENT_LT,
             relief=tk.FLAT, bd=0, cursor="hand2", padx=S2,
             command=self._scan_cameras,
         )
@@ -1099,14 +1190,14 @@ class HawkSightApp(tk.Tk):
         ).pack(side=tk.LEFT)
         self._lbl_conf = tk.Label(cell, text=f"{DEFAULT_CONF:.0%}",
                                   font=(FONT, 9, "bold"),
-                                  bg=bg, fg=P.ORANGE)
+                                  bg=bg, fg=P.ACCENT)
         self._lbl_conf.pack(side=tk.LEFT, padx=(S2, 0))
 
         # Replay time: − slider + and the value
         cell = row(3, "Replay time")
         step = dict(font=(FONT, 10, "bold"), width=2,
                     bg=P.CARD_BG, fg=P.FG, disabledforeground=P.FG_DIM,
-                    activebackground=P.SEP, activeforeground=P.ORANGE_LT,
+                    activebackground=P.SEP, activeforeground=P.ACCENT_LT,
                     relief=tk.FLAT, bd=0, cursor="hand2")
         self._btn_replay_less = tk.Button(
             cell, text="−", command=lambda: self._step_replay(-1), **step)
@@ -1121,7 +1212,7 @@ class HawkSightApp(tk.Tk):
             cell, text="+", command=lambda: self._step_replay(1), **step)
         self._btn_replay_more.pack(side=tk.LEFT, fill=tk.Y, padx=(S1, 0))
         self._lbl_replay = tk.Label(cell, font=(FONT, 9, "bold"),
-                                    bg=bg, fg=P.ORANGE)
+                                    bg=bg, fg=P.ACCENT)
         self._lbl_replay.pack(side=tk.LEFT, padx=(S2, 0))
         self._set_replay_seconds(self._replay.seconds)
 
@@ -1132,8 +1223,8 @@ class HawkSightApp(tk.Tk):
         foot.pack(fill=tk.X, padx=S4, pady=S3)
         self._btn_settings_close = PillButton(
             foot, "Close", self._close_settings, parent_bg=bg,
-            bg=P.CARD_BG, fg=P.FG, hover_bg=P.ORANGE,
-            hover_fg="white", off_bg=P.PANEL, off_fg="#77777a")
+            bg=P.CARD_BG, fg=P.FG, hover_bg=P.ACCENT,
+            hover_fg=P.ON_ACCENT, off_bg=P.PANEL, off_fg=Palette.OFF_FG)
         self._btn_settings_close.pack(side=tk.RIGHT)
 
     @property
@@ -1178,7 +1269,7 @@ class HawkSightApp(tk.Tk):
 
         key_look = dict(font=(FONT, 9, "bold"), width=14, bg=P.CARD_BG,
                         fg=P.FG, activebackground=P.SEP,
-                        activeforeground=P.ORANGE_LT, relief=tk.FLAT,
+                        activeforeground=P.ACCENT_LT, relief=tk.FLAT,
                         bd=0, cursor="hand2")
         self._key_buttons: dict[str, tk.Button] = {}
         for r, (action, name, _) in enumerate(SHORTCUTS, start=1):
@@ -1206,7 +1297,7 @@ class HawkSightApp(tk.Tk):
         self._btn_keys_reset = tk.Button(
             tab, text="Reset to defaults", font=(FONT, 9),
             bg=P.CARD_BG, fg=P.FG,
-            activebackground=P.SEP, activeforeground=P.ORANGE_LT,
+            activebackground=P.SEP, activeforeground=P.ACCENT_LT,
             relief=tk.FLAT, bd=0, cursor="hand2", padx=S2,
             command=self._reset_keys)
         self._btn_keys_reset.grid(row=r + 2, column=0, sticky=tk.W,
@@ -1220,7 +1311,7 @@ class HawkSightApp(tk.Tk):
         self._cancel_capture()
         self._capturing = action
         self._key_buttons[action].config(text="Press a key…",
-                                         fg=Palette.ORANGE_LT)
+                                         fg=Palette.ACCENT_LT)
         self._key_message("")
         self._settings.focus_force()   # the next key goes to this window
 
@@ -1314,7 +1405,7 @@ class HawkSightApp(tk.Tk):
                                            bg=P.PANEL, fg=P.FG_DIM)
             self._lbl_shot_time.pack(side=tk.RIGHT, anchor=tk.S)
             # Thin orange frame around the picture; click to open it.
-            ring = tk.Frame(self._shot_box, bg=P.ORANGE)
+            ring = tk.Frame(self._shot_box, bg=P.ACCENT)
             ring.pack()
             self._lbl_shot = tk.Label(ring, bg=P.CARD_BG, bd=0,
                                       cursor="hand2")
@@ -1355,8 +1446,8 @@ class HawkSightApp(tk.Tk):
         # Shown under "Show log" only while a replay is playing.
         self._btn_continue = tk.Button(
             parent, text="▶   CONTINUE LIVE", font=(FONT, 12, "bold"),
-            bg=P.GREEN, fg="white",
-            activebackground=P.GREEN_DK, activeforeground="white",
+            bg=P.GREEN, fg=P.ON_GREEN,
+            activebackground=P.GREEN_DK, activeforeground=P.ON_GREEN,
             relief=tk.FLAT, bd=0, cursor="hand2",
             command=self._on_continue,
         )
@@ -1383,12 +1474,12 @@ class HawkSightApp(tk.Tk):
             font=(MONO, 9), relief=tk.FLAT,
             wrap=tk.WORD, state=tk.DISABLED,
             padx=S2, pady=S1, spacing1=1, spacing3=1,
-            insertbackground=P.ORANGE,
-            selectbackground="#4a3020",
+            insertbackground=P.ACCENT,
+            selectbackground=Palette.SELECT,
         )
-        self._log.tag_configure("detect", foreground=P.ORANGE_LT)
+        self._log.tag_configure("detect", foreground=P.ACCENT_LT)
         self._log.tag_configure("clear",  foreground=P.FG_DIM)
-        self._log.tag_configure("snap",   foreground="#5dade2")
+        self._log.tag_configure("snap",   foreground=Palette.SNAP)
         self._log.tag_configure("warn",   foreground=P.WARN)
         self._log.tag_configure("div",    foreground=P.FG_DIM)
 
@@ -1782,12 +1873,12 @@ class HawkSightApp(tk.Tk):
         P = Palette
         self._light.itemconfig(self._light_dot,
                                fill=P.LIGHT_ON if on else P.LIGHT_DIM)
-        self._border.config(bg=P.ORANGE_LT if on else P.ORANGE_DK)
+        self._border.config(bg=P.ACCENT_LT if on else P.ACCENT_DK)
 
     def _reset_alert(self):
         self._alert_blink.stop()
         self._light.itemconfig(self._light_dot, fill=Palette.LIGHT_OFF)
-        self._border.config(bg=Palette.ORANGE)
+        self._border.config(bg=Palette.ACCENT)
 
     # ── Log helpers ───────────────────────────────────────────────────────────
 

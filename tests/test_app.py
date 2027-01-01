@@ -840,7 +840,7 @@ class SanadChatTests(AppTestCase):
         self.app._chat_entry.insert(0, text)
         self.app._chat_on_send()
         self.assertTrue(_pump_until(self.app, lambda: not self.app._sanad_busy))
-        chat = self.app._chat_display.get("1.0", tk.END)
+        chat = self.app._chat_display.text
         self.assertNotIn("Thinking", chat)
         return chat
 
@@ -851,6 +851,26 @@ class SanadChatTests(AppTestCase):
             box.winfo_rootx() + box.winfo_width() // 2,
             box.winfo_rooty() + box.winfo_height() // 2)
         self.assertIs(top, box)
+
+    def test_bubbles_stay_inside_the_chat_on_their_own_side(self):
+        self.app.update()
+        view = self.app._chat_display
+        for role in ("user", "sanad"):
+            view._messages = []
+            view.add(role, "any cylinders near the gate? " * 6)
+            self.app.update()
+            x1, _, x2, _ = view.bbox("all")
+            self.assertGreaterEqual(x1, 0)
+            self.assertLessEqual(x2, view.winfo_width())
+            left, right = x1, view.winfo_width() - x2
+            self.assertTrue(left > right if role == "user" else right > left)
+
+    def test_long_chat_scrolls_to_the_newest_message(self):
+        self.app.update()
+        for n in range(30):
+            self.app._chat_add("sanad", f"message {n}")
+        self.app.update()
+        self.assertEqual(self.app._chat_display.yview()[1], 1.0)
 
     def test_without_ollama_keyword_replies_still_work(self):
         chat = self.ask("hello")
@@ -864,14 +884,14 @@ class SanadChatTests(AppTestCase):
         self.app._sanad.feed_detection(2, 0.91)
         self.app._sanad_send("scan for cylinders", instant=True)
         self.assertIn("2 gas cylinders detected",
-                      self.app._chat_display.get("1.0", tk.END))
+                      self.app._chat_display.text)
 
     def test_scan_button_while_thinking_keeps_its_answer(self):
         self.connect(say("All good."))
         self.app._sanad_send("hey")
         self.app._sanad_send("scan for cylinders", instant=True)
         _pump_until(self.app, lambda: not self.app._sanad_busy)
-        chat = self.app._chat_display.get("1.0", tk.END)
+        chat = self.app._chat_display.text
         self.assertIn("The camera is off", chat)
         self.assertIn("All good.", chat)
         self.assertNotIn("Thinking", chat)

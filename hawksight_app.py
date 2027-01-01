@@ -1123,8 +1123,8 @@ class HawkSightApp(tk.Tk):
         elif text:
             self._sanad_send(text, aloud=True)
         else:
-            self._chat_add("sanad", "I didn't hear anything. Press 🎤 and "
-                                    "try again, a little closer to the mic.")
+            self._chat_add("sanad", self._ears.why or
+                           "I didn't hear anything. Press 🎤 and try again.")
 
     def _speaking_failed(self, why: str):
         # Shown once: the same problem would follow every answer.

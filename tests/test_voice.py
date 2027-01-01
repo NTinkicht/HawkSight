@@ -7,7 +7,8 @@ from unittest import mock
 
 import numpy as np
 
-from sanad.voice import Ears, Mouth, is_arabic, read_wav, speakable
+from sanad.voice import (Ears, Mouth, is_arabic, other_microphones,
+                         read_wav, speakable)
 
 
 class FakeWhisper:
@@ -43,6 +44,70 @@ class EarsTest(unittest.TestCase):
             [("en", 0.9)], segment("start the camera"),
             segment("thanks for watching", 0.9))
         self.assertEqual(text, "start the camera")
+
+
+class FakeStream:
+    def __init__(self, level, device, callback, **_):
+        self._send = lambda: callback(
+            np.full((16000, 1), level(device), np.float32))
+
+    def start(self):
+        for _ in range(8):
+            self._send()
+
+    def stop(self):
+        pass
+
+    close = stop
+
+
+class FakeSound:
+    """Two microphones, one sound-card loopback and one speaker."""
+    DEVICES = [dict(name=n, hostapi=h, max_input_channels=c) for n, h, c in (
+        ("Webcam", 0, 1), ("Headset", 0, 1), ("Stereo Mix", 0, 2),
+        ("Speakers", 0, 0), ("Headset", 1, 1))]
+
+    def __init__(self, levels):
+        self._levels = levels
+
+    def query_devices(self, device=0, kind=None):
+        if kind is None and device == 0:
+            return self.DEVICES
+        return self.DEVICES[device or 0]
+
+    def InputStream(self, **options):
+        return FakeStream(lambda d: self._levels[d or 0], **options)
+
+
+class MicrophoneTest(unittest.TestCase):
+    def record(self, levels):
+        ears = Ears()
+        heard = lambda audio: (0.1, 1.0) if audio.max() > 0.1 else None
+        with mock.patch("sanad.voice._sounddevice",
+                        return_value=FakeSound(levels)), \
+                mock.patch.object(Ears, "_speech_span", staticmethod(heard)):
+            return ears.record(), ears
+
+    def test_quiet_microphone_is_turned_up(self):
+        audio, _ = self.record([0.01, 0])
+        self.assertAlmostEqual(float(audio.max()), 0.4, places=2)
+
+    def test_dead_default_switches_to_the_one_that_hears(self):
+        audio, ears = self.record([0, 0.3])
+        self.assertIsNone(audio)
+        self.assertEqual(ears._device, 1)
+        self.assertIn("Headset", ears.why)
+        self.assertIn("say that again", ears.why)
+
+    def test_all_silent_names_the_microphone_and_the_setting(self):
+        audio, ears = self.record([0, 0])
+        self.assertIsNone(audio)
+        self.assertIn("Webcam", ears.why)
+        self.assertIn("completely silent", ears.why)
+
+    def test_only_real_microphones_are_tried(self):
+        self.assertEqual(other_microphones(FakeSound([]), None),
+                         [(1, "Headset")])
 
 
 class MouthTest(unittest.TestCase):

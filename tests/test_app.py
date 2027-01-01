@@ -1,6 +1,7 @@
 """GUI tests for HawkSightApp. Skipped when Tk can't open a window."""
 
 import dataclasses
+import gc
 import http.server
 import json
 import tempfile
@@ -88,6 +89,10 @@ class AppTestCase(unittest.TestCase):
 
     def tearDown(self):
         self.app.on_close()
+        # Free the closed window here: if Python did it later on one of
+        # Sanad's threads, Tk would stall that thread for a second each time.
+        self.app = None
+        gc.collect()
 
     def write_settings(self):
         """Override to start the app with a saved settings file."""
@@ -281,6 +286,7 @@ class ControlsTabTest(AppTestCase):
         shown = {a: b["text"] for a, b in self.app._key_buttons.items()}
         self.assertEqual(shown, {"start": "S", "stop": "X", "shot": "P",
                                  "replay": "R", "continue": "C",
+                                 "talk": "V",
                                  "fullscreen": "F9"})
         self.assertIs(self.app._key_buttons["shot"].winfo_toplevel(),
                       self.app._settings)
@@ -926,6 +932,51 @@ class SanadChatTests(AppTestCase):
         with mock.patch.object(self.app, "_on_stop") as stop:
             self.ask("how are you")
         stop.assert_not_called()
+
+    def speak(self, heard):
+        """Press the microphone; `heard` is what the fake ears return."""
+        def listen(on_state):
+            on_state("listening")
+            on_state("writing")
+            if isinstance(heard, Exception):
+                raise heard
+            return heard
+        with mock.patch.object(self.app._ears, "listen", listen):
+            self.app._btn_mic.invoke()
+            self.assertEqual(self.app._btn_mic["text"], "■")
+            self.assertTrue(_pump_until(self.app, lambda: not (
+                self.app._listening or self.app._sanad_busy)))
+        chat = self.app._chat_display.text
+        self.assertNotIn("Listening", chat)
+        return chat
+
+    def test_spoken_question_gets_a_spoken_answer(self):
+        fake = self.connect(say("The camera is off."), say("Yes."), say("Ok."))
+        with mock.patch.object(self.app._mouth, "say") as aloud:
+            chat = self.speak("what do you see")
+            self.assertIn("what do you see", chat)
+            self.assertEqual(aloud.call_args[0][0], "The camera is off.")
+            self.ask("typed question")           # typed: written answer only
+            self.assertEqual(aloud.call_count, 1)
+            self.app._btn_voice.invoke()         # voice off
+            self.speak("are you there")
+            self.assertEqual(aloud.call_count, 1)
+        self.assertEqual(len(fake.requests), 3)
+
+    def test_silence_and_missing_voice_setup_are_explained(self):
+        fake = self.connect()
+        self.assertIn("I didn't hear anything", self.speak(""))
+        self.assertIn("python -m sanad.voice", self.speak(
+            hawksight_app.VoiceUnavailable("run python -m sanad.voice")))
+        self.assertEqual(self.app._btn_mic["text"], "🎤")
+        self.assertEqual(fake.requests, [])
+
+    def test_second_press_finishes_the_question(self):
+        self.app._listening = True
+        with mock.patch.object(self.app._ears, "finish") as finish:
+            self.app._on_mic()
+        finish.assert_called_once()
+        self.app._listening = False
 
     def test_typing_in_chat_does_not_press_shortcuts(self):
         action = mock.Mock()

@@ -1,0 +1,6 @@
+# Talking to Sanad (optional). Install, then run the one-time setup:
+#   python -m pip install -r requirements-voice.txt
+#   python -m sanad.voice
+faster-whisper==1.2.1      # speech to text, runs on this computer
+sounddevice==0.5.6         # microphone and speakers
+winrt-Windows.Media.SpeechSynthesis ; sys_platform == "win32"   # Windows voices

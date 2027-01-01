@@ -194,3 +194,14 @@ the video area says what happened and what to do next in plain words.
 3. Start HawkSight as usual
 
 Without Ollama, Sanad falls back to simple keyword replies.
+
+## Talking to Sanad (optional, Windows)
+
+1. `python -m pip install -r requirements-voice.txt`
+2. `python -m sanad.voice` downloads the speech model (about 480 MB, once)
+   and tests the microphone and speakers
+3. In HawkSight press the microphone button (or V), speak Arabic or English,
+   and stop talking. Sanad answers aloud.
+
+For spoken Arabic answers Windows needs an Arabic voice: Settings > Time &
+language > Speech > Add voices. Audio is never saved or sent anywhere.

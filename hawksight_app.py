@@ -25,6 +25,7 @@ from src.core import (
     SystemController, VideoSource, available_models, list_cameras,
 )
 from sanad.app_agent import SanadAppAgent
+from sanad.voice import Ears, Mouth, VoiceUnavailable, is_arabic
 
 # ─── Paths and settings ──────────────────────────────────────────────────────
 
@@ -87,6 +88,7 @@ SHORTCUTS = (("start",      "Start",         "s"),
              ("shot",       "Screenshot",    "p"),
              ("replay",     "Replay",        "r"),
              ("continue",   "Continue live", "c"),
+             ("talk",       "Talk",          "v"),
              ("fullscreen", "Full screen",   "F9"))
 DEFAULT_KEYS = {action: key for action, _, key in SHORTCUTS}
 SHORTCUT_NAMES = {action: name for action, name, _ in SHORTCUTS}
@@ -228,9 +230,7 @@ class ChatView(tk.Canvas):
             text=f"{'You' if mine else 'Sanad'}  {message['time']}",
             fill=P.FG_DIM)
         y = self.bbox(name)[3] + 3
-        # The first letter decides the direction: "Hi, I'm سند" is English.
-        first = next((c for c in message["text"] if c.isalpha()), "")
-        arabic = "\u0600" <= first <= "\u06ff"
+        arabic = is_arabic(message["text"])
         label = self.create_text(
             0, 0, anchor=tk.NW, text=message["text"], fill=color,
             font=(FONT, 10), justify=tk.RIGHT if arabic else tk.LEFT,
@@ -649,6 +649,7 @@ class HawkSightApp(tk.Tk):
             "shot":       self._btn_shot.invoke,
             "replay":     self._btn_replay.invoke,
             "continue":   self._btn_continue.invoke,
+            "talk":       self._on_mic,
             "fullscreen": self._toggle_fullscreen,
         }
 
@@ -887,8 +888,12 @@ class HawkSightApp(tk.Tk):
         hdr.pack(fill=tk.X, pady=(0, S2))
         tk.Label(hdr, text="سند  Sanad", font=(FONT, 11, "bold"),
                  bg=P.PANEL, fg=P.SANAD).pack(side=tk.LEFT)
-        tk.Label(hdr, text="AI Companion", font=(FONT, 8),
-                 bg=P.PANEL, fg=P.FG_DIM).pack(side=tk.RIGHT, anchor=tk.S)
+        self._btn_voice = tk.Button(
+            hdr, font=(FONT, 8), bg=P.PANEL, fg=P.FG_MID,
+            activebackground=P.SEP, activeforeground=P.FG,
+            relief=tk.FLAT, bd=0, cursor="hand2", padx=S1,
+            command=self._toggle_voice)
+        self._btn_voice.pack(side=tk.RIGHT)
 
         # Chat display. The text and scrollbar must be children of chat_inner:
         # as siblings created before it, they end up hidden behind it.
@@ -949,12 +954,24 @@ class HawkSightApp(tk.Tk):
             command=self._chat_on_send,
         )
         send_btn.pack(side=tk.RIGHT)
+        self._btn_mic = tk.Button(
+            input_row, font=(FONT, 10, "bold"), relief=tk.FLAT, bd=0,
+            cursor="hand2", padx=6, pady=2, command=self._on_mic)
+        self._btn_mic.pack(side=tk.RIGHT, padx=(0, S1))
 
         # Initialize the agent
         self._sanad = SanadAppAgent()
         self._sanad_ready = False
         self._sanad_busy = False
-        self._ui_jobs = queue.Queue()   # work for the UI from Sanad's thread
+        self._ui_jobs = queue.Queue()   # work for the UI from other threads
+        self._run_ui_jobs()
+
+        # Voice: questions asked aloud are answered aloud, unless muted.
+        self._ears, self._mouth = Ears(), Mouth()
+        self._listening = False
+        self._muted = False
+        self._last_voice_problem = ""
+        self._show_voice_state()
 
         # Show welcome message
         self._chat_add("sanad", "Hello! I'm Sanad (سند), your AI companion. "
@@ -984,12 +1001,13 @@ class HawkSightApp(tk.Tk):
         text = self._chat_entry.get().strip()
         if not text or text == "Ask Sanad…":
             return
-        if self._sanad_busy:      # keep the text until Sanad has answered
+        if self._sanad_busy or self._listening:   # keep the text for later
             return
         self._chat_entry.delete(0, tk.END)
         self._sanad_send(text)
 
-    def _sanad_send(self, text: str, instant: bool = False):
+    def _sanad_send(self, text: str, instant: bool = False,
+                    aloud: bool = False):
         """Send a message to Sanad and display the response."""
         if self._sanad_busy and not instant:
             return
@@ -1012,9 +1030,8 @@ class HawkSightApp(tk.Tk):
                         lambda: self._sanad_press(name)))
             except Exception as exc:
                 reply = f"Something went wrong: {exc}"
-            self._ui_jobs.put(lambda: self._sanad_reply(reply))
+            self._ui_jobs.put(lambda: self._sanad_reply(reply, aloud))
         threading.Thread(target=work, daemon=True).start()
-        self._run_ui_jobs()
 
     def _on_ui_thread(self, job):
         """Called from Sanad's thread: run job() on the UI thread, wait for
@@ -1035,13 +1052,85 @@ class HawkSightApp(tk.Tk):
     def _run_ui_jobs(self):
         while not self._ui_jobs.empty():
             self._ui_jobs.get()()
-        if self._sanad_busy:
-            self.after(50, self._run_ui_jobs)
+        self.after(50, self._run_ui_jobs)
 
-    def _sanad_reply(self, text: str):
+    def _sanad_reply(self, text: str, aloud: bool = False):
         self._sanad_busy = False
         self._chat_display.drop_temporary()
         self._chat_add("sanad", text)
+        if aloud and not self._muted:
+            self._mouth.say(text, on_problem=lambda why: self._ui_jobs.put(
+                lambda: self._speaking_failed(why)))
+
+    # ── Talking to Sanad ──────────────────────────────────────────────────────
+
+    def _show_voice_state(self):
+        P = Palette
+        if self._listening:
+            look = dict(text="■", bg=P.RED, fg="white",
+                        activebackground=P.RED_DK, activeforeground="white")
+        else:
+            look = dict(text="🎤", bg=P.ACTION, fg=P.ON_ACTION,
+                        activebackground=P.ACTION_LT,
+                        activeforeground=P.ON_ACTION)
+        self._btn_mic.config(**look)
+        self._btn_voice.config(text="🔇 Voice off" if self._muted
+                               else "🔊 Voice on")
+
+    def _toggle_voice(self):
+        self._muted = not self._muted
+        if self._muted:
+            self._mouth.stop()
+        self._show_voice_state()
+
+    def _on_mic(self):
+        """Start listening; pressed again, answer what was said so far."""
+        if self._listening:
+            self._ears.finish()
+            return
+        if self._sanad_busy:
+            return
+        self._mouth.stop()          # or the microphone would hear Sanad
+        self._listening = True
+        self._show_voice_state()
+        self._chat_add("user", "Opening the microphone…", mark=True)
+        words = {"listening": "Listening… speak now",
+                 "writing": "Writing what you said…"}
+
+        def on_state(state):
+            self._ui_jobs.put(lambda: self._show_listening(words[state]))
+
+        def work():
+            try:
+                text, problem = self._ears.listen(on_state), ""
+            except VoiceUnavailable as exc:
+                text, problem = "", str(exc)
+            except Exception as exc:
+                text, problem = "", f"Voice stopped working: {exc}"
+            self._ui_jobs.put(lambda: self._heard(text, problem))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_listening(self, words: str):
+        self._chat_display.drop_temporary()
+        self._chat_add("user", words, mark=True)
+
+    def _heard(self, text: str, problem: str):
+        self._listening = False
+        self._show_voice_state()
+        self._chat_display.drop_temporary()
+        if problem:
+            self._chat_add("sanad", problem)
+        elif text:
+            self._sanad_send(text, aloud=True)
+        else:
+            self._chat_add("sanad", "I didn't hear anything. Press 🎤 and "
+                                    "try again, a little closer to the mic.")
+
+    def _speaking_failed(self, why: str):
+        # Shown once: the same problem would follow every answer.
+        if why != self._last_voice_problem:
+            self._last_voice_problem = why
+            self._chat_add("sanad", why)
 
     def _sanad_facts(self) -> str:
         """What Sanad is allowed to know, taken from the live app."""
@@ -1900,6 +1989,8 @@ class HawkSightApp(tk.Tk):
         # status restore, …) so none fires after the window is gone.
         for after_id in self.tk.splitlist(self.tk.call("after", "info")):
             self.after_cancel(after_id)
+        self._ears.finish()
+        self._mouth.stop()
         self._controller.stop()
         self.destroy()
 
